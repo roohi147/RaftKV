@@ -1,0 +1,649 @@
+// Package client provides a fault-tolerant Go client library for RaftKV
+// with automatic leader discovery, LeaderHint redirection, bounded
+// exponential backoff with full jitter, and idempotent retry sessions.
+package client
+
+import (
+	"context"
+	crand "crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
+)
+
+const (
+	defaultBaseBackoff = 50 * time.Millisecond
+	defaultMaxBackoff  = 2 * time.Second
+	defaultMaxAttempts = 10
+)
+
+// ErrNoSeeds indicates no cluster seed addresses were provided.
+var ErrNoSeeds = errors.New("client: at least one seed address is required")
+
+// Options configures a RaftKV Client.
+type Options struct {
+	Addrs         []string
+	ClientID      string
+	DialCreds     credentials.TransportCredentials
+	PerRPCCreds   credentials.PerRPCCredentials
+	BaseBackoff   time.Duration
+	MaxBackoff    time.Duration
+	MaxAttempts   int
+	RPCTimeout    time.Duration
+	SeedRand      uint64
+	ExtraDialOpts []grpc.DialOption
+}
+
+// CASResult holds the deterministic outcome of a CompareAndSwap operation.
+type CASResult struct {
+	Swapped      bool
+	KeyExists    bool
+	CurrentValue []byte
+	Deduplicated bool
+}
+
+// Client is a thread-safe RaftKV client with leader caching, redirect
+// following, and exactly-once retry semantics via (client_id, seq).
+type Client struct {
+	seeds       []string
+	clientID    string
+	seq         atomic.Uint64
+	baseBackoff time.Duration
+	maxBackoff  time.Duration
+	maxAttempts int
+	rpcTimeout  time.Duration
+
+	dialCreds   credentials.TransportCredentials
+	perRPCCreds credentials.PerRPCCredentials
+	extraOpts   []grpc.DialOption
+
+	rngMu sync.Mutex
+	rng   *rand.Rand
+
+	// Serializes mutating operations per client instance so (client_id, seq)
+	// never arrives out-of-order at the leader under concurrent callers.
+	writeSem chan struct{}
+
+	mu         sync.Mutex
+	closed     bool
+	leaderAddr string
+	seedIdx    int
+	nodeAddrs  map[string]string
+	conns      map[string]*grpc.ClientConn
+}
+
+// New creates a RaftKV Client targeting opts.Addrs. Call Close() when done.
+func New(opts Options) (*Client, error) {
+	if len(opts.Addrs) == 0 {
+		return nil, ErrNoSeeds
+	}
+	seeds := make([]string, 0, len(opts.Addrs))
+	for _, a := range opts.Addrs {
+		if a != "" {
+			seeds = append(seeds, a)
+		}
+	}
+	if len(seeds) == 0 {
+		return nil, ErrNoSeeds
+	}
+
+	cid := opts.ClientID
+	if cid == "" {
+		var err error
+		cid, err = randomUUIDv4()
+		if err != nil {
+			return nil, fmt.Errorf("client: generate client_id: %w", err)
+		}
+	}
+
+	baseBackoff := opts.BaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = defaultBaseBackoff
+	}
+	maxBackoff := opts.MaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultMaxBackoff
+	}
+	maxAttempts := opts.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultMaxAttempts
+	}
+	rpcTimeout := opts.RPCTimeout
+	if rpcTimeout <= 0 {
+		rpcTimeout = 5 * time.Second
+	}
+	dialCreds := opts.DialCreds
+	if dialCreds == nil {
+		dialCreds = insecure.NewCredentials()
+	}
+
+	var rng *rand.Rand
+	if opts.SeedRand != 0 {
+		rng = rand.New(rand.NewPCG(opts.SeedRand, opts.SeedRand^0x9e3779b97f4a7c15)) //nolint:gosec // jitter seed, not crypto
+	} else {
+		rng = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())) //nolint:gosec // backoff jitter, not crypto
+	}
+
+	return &Client{
+		seeds:       seeds,
+		clientID:    cid,
+		baseBackoff: baseBackoff,
+		maxBackoff:  maxBackoff,
+		maxAttempts: maxAttempts,
+		rpcTimeout:  rpcTimeout,
+		dialCreds:   dialCreds,
+		perRPCCreds: opts.PerRPCCreds,
+		extraOpts:   append([]grpc.DialOption(nil), opts.ExtraDialOpts...),
+		rng:         rng,
+		writeSem:    make(chan struct{}, 1),
+		leaderAddr:  seeds[0],
+		nodeAddrs:   make(map[string]string),
+		conns:       make(map[string]*grpc.ClientConn),
+	}, nil
+}
+
+// ClientID returns the stable UUID associated with this client session.
+func (c *Client) ClientID() string {
+	return c.clientID
+}
+
+// LeaderAddr returns the currently cached leader address.
+func (c *Client) LeaderAddr() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.leaderAddr
+}
+
+// Close closes all underlying gRPC client connections.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	conns := make([]*grpc.ClientConn, 0, len(c.conns))
+	for _, conn := range c.conns {
+		conns = append(conns, conn)
+	}
+	c.conns = make(map[string]*grpc.ClientConn)
+	c.mu.Unlock()
+
+	var errs []error
+	for _, conn := range conns {
+		if err := conn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Put writes key -> value with automatic leader routing and idempotent retries.
+func (c *Client) Put(ctx context.Context, key string, value []byte) (bool, error) {
+	if err := c.acquireWriteSlot(ctx); err != nil {
+		return false, err
+	}
+	defer c.releaseWriteSlot()
+
+	seq := c.seq.Add(1)
+	var dedup bool
+	err := c.withRetry(ctx, func(callCtx context.Context, kvClient raftkvv1.KVServiceClient) error {
+		resp, callErr := kvClient.Put(callCtx, &raftkvv1.PutRequest{
+			Key:      key,
+			Value:    value,
+			ClientId: c.clientID,
+			Seq:      seq,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		dedup = resp.GetDeduplicated()
+		return nil
+	})
+	return dedup, err
+}
+
+// Get performs a linearizable read for key via Leader ReadIndex.
+func (c *Client) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	var val []byte
+	var found bool
+	err := c.withRetry(ctx, func(callCtx context.Context, kvClient raftkvv1.KVServiceClient) error {
+		resp, callErr := kvClient.Get(callCtx, &raftkvv1.GetRequest{Key: key})
+		if callErr != nil {
+			return callErr
+		}
+		val = resp.GetValue()
+		found = resp.GetFound()
+		return nil
+	})
+	return val, found, err
+}
+
+// Delete removes key with automatic leader routing and idempotent retries.
+func (c *Client) Delete(ctx context.Context, key string) (deleted bool, err error) {
+	if slotErr := c.acquireWriteSlot(ctx); slotErr != nil {
+		return false, slotErr
+	}
+	defer c.releaseWriteSlot()
+
+	seq := c.seq.Add(1)
+	err = c.withRetry(ctx, func(callCtx context.Context, kvClient raftkvv1.KVServiceClient) error {
+		resp, callErr := kvClient.Delete(callCtx, &raftkvv1.DeleteRequest{
+			Key:      key,
+			ClientId: c.clientID,
+			Seq:      seq,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		deleted = resp.GetDeleted()
+		return nil
+	})
+	return deleted, err
+}
+
+// CompareAndSwap atomically updates key if its current existence/value matches
+// the expected precondition, reusing (client_id, seq) safely across retries.
+func (c *Client) CompareAndSwap(ctx context.Context, key string, expected []byte, expectedPresent bool, newValue []byte) (CASResult, error) {
+	if err := c.acquireWriteSlot(ctx); err != nil {
+		return CASResult{}, err
+	}
+	defer c.releaseWriteSlot()
+
+	seq := c.seq.Add(1)
+	var out CASResult
+	err := c.withRetry(ctx, func(callCtx context.Context, kvClient raftkvv1.KVServiceClient) error {
+		resp, callErr := kvClient.CompareAndSwap(callCtx, &raftkvv1.CompareAndSwapRequest{
+			Key:             key,
+			ExpectedValue:   expected,
+			ExpectedPresent: expectedPresent,
+			NewValue:        newValue,
+			ClientId:        c.clientID,
+			Seq:             seq,
+		})
+		if callErr != nil {
+			if st, ok := status.FromError(callErr); ok && st.Code() == codes.Aborted {
+				for _, det := range st.Details() {
+					if casResp, isCAS := det.(*raftkvv1.CompareAndSwapResponse); isCAS {
+						out = CASResult{
+							Swapped:      false,
+							KeyExists:    casResp.GetKeyExists(),
+							CurrentValue: casResp.GetCurrentValue(),
+							Deduplicated: casResp.GetDeduplicated(),
+						}
+						return nil
+					}
+				}
+			}
+			return callErr
+		}
+		out = CASResult{
+			Swapped:      resp.GetSwapped(),
+			KeyExists:    resp.GetKeyExists(),
+			CurrentValue: resp.GetCurrentValue(),
+			Deduplicated: resp.GetDeduplicated(),
+		}
+		return nil
+	})
+	return out, err
+}
+
+// Status queries AdminService.Status from targetAddr (or a reachable seed if empty).
+func (c *Client) Status(ctx context.Context, targetAddr string) (*raftkvv1.StatusResponse, error) {
+	if targetAddr != "" {
+		return c.statusFromAddr(ctx, targetAddr)
+	}
+	var lastErr error
+	for _, addr := range c.candidateAddrs() {
+		resp, err := c.statusFromAddr(ctx, addr)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		return nil, errors.New("client: no cluster address available")
+	}
+	return nil, lastErr
+}
+
+func (c *Client) statusFromAddr(ctx context.Context, addr string) (*raftkvv1.StatusResponse, error) {
+	conn, err := c.connForAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	callCtx, cancel := c.withCallTimeout(ctx)
+	defer cancel()
+	resp, err := raftkvv1.NewAdminServiceClient(conn).Status(callCtx, &raftkvv1.StatusRequest{})
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if resp.GetNodeId() != "" {
+		c.nodeAddrs[resp.GetNodeId()] = addr
+	}
+	if resp.GetLeaderClientAddr() != "" {
+		c.leaderAddr = resp.GetLeaderClientAddr()
+	} else if resp.GetRole() == "leader" {
+		c.leaderAddr = addr
+	}
+	c.mu.Unlock()
+	return resp, nil
+}
+
+func (c *Client) acquireWriteSlot(ctx context.Context) error {
+	select {
+	case c.writeSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) releaseWriteSlot() {
+	<-c.writeSem
+}
+
+// AddNode adds a node to the cluster (optionally staying a non-voting learner).
+func (c *Client) AddNode(ctx context.Context, nodeID, raftAddr string, asLearner bool) ([]*raftkvv1.Member, error) {
+	var members []*raftkvv1.Member
+	err := c.withAdminRetry(ctx, func(callCtx context.Context, adminClient raftkvv1.AdminServiceClient) error {
+		resp, callErr := adminClient.AddNode(callCtx, &raftkvv1.AddNodeRequest{
+			NodeId:    nodeID,
+			RaftAddr:  raftAddr,
+			AsLearner: asLearner,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		members = resp.GetMembers()
+		return nil
+	})
+	return members, err
+}
+
+// RemoveNode removes nodeID from cluster membership.
+func (c *Client) RemoveNode(ctx context.Context, nodeID string) ([]*raftkvv1.Member, error) {
+	var members []*raftkvv1.Member
+	err := c.withAdminRetry(ctx, func(callCtx context.Context, adminClient raftkvv1.AdminServiceClient) error {
+		resp, callErr := adminClient.RemoveNode(callCtx, &raftkvv1.RemoveNodeRequest{
+			NodeId: nodeID,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		members = resp.GetMembers()
+		return nil
+	})
+	return members, err
+}
+
+// TransferLeadership transfers Raft leadership to targetID (or the most
+// caught-up voter when targetID is empty).
+func (c *Client) TransferLeadership(ctx context.Context, targetID string) (string, error) {
+	var newLeader string
+	err := c.withAdminRetry(ctx, func(callCtx context.Context, adminClient raftkvv1.AdminServiceClient) error {
+		resp, callErr := adminClient.TransferLeadership(callCtx, &raftkvv1.TransferLeadershipRequest{
+			TargetId: targetID,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		newLeader = resp.GetNewLeaderId()
+		return nil
+	})
+	return newLeader, err
+}
+
+// Backup downloads a consistent snapshot binary stream from the cluster leader
+// (or a reachable node) and writes it sequentially into dst.
+func (c *Client) Backup(ctx context.Context, dst io.Writer) (index, term uint64, err error) {
+	if dst == nil {
+		return 0, 0, errors.New("client: backup destination writer is required")
+	}
+	addr := c.pickTarget()
+	conn, err := c.connForAddr(addr)
+	if err != nil {
+		return 0, 0, err
+	}
+	stream, err := raftkvv1.NewAdminServiceClient(conn).Backup(ctx, &raftkvv1.BackupRequest{})
+	if err != nil {
+		return 0, 0, err
+	}
+	for {
+		msg, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			return index, term, recvErr
+		}
+		index = msg.GetIndex()
+		term = msg.GetTerm()
+		if len(msg.GetChunk()) > 0 {
+			if _, wErr := dst.Write(msg.GetChunk()); wErr != nil {
+				return index, term, wErr
+			}
+		}
+	}
+	return index, term, nil
+}
+
+func (c *Client) withAdminRetry(ctx context.Context, fn func(context.Context, raftkvv1.AdminServiceClient) error) error {
+	return c.retryLoop(ctx, func(callCtx context.Context, conn *grpc.ClientConn) error {
+		return fn(callCtx, raftkvv1.NewAdminServiceClient(conn))
+	})
+}
+
+func (c *Client) withRetry(ctx context.Context, fn func(context.Context, raftkvv1.KVServiceClient) error) error {
+	return c.retryLoop(ctx, func(callCtx context.Context, conn *grpc.ClientConn) error {
+		return fn(callCtx, raftkvv1.NewKVServiceClient(conn))
+	})
+}
+
+func (c *Client) retryLoop(ctx context.Context, fn func(context.Context, *grpc.ClientConn) error) error {
+	var lastErr error
+	for attempt := range c.maxAttempts {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		addr := c.pickTarget()
+		conn, err := c.connForAddr(addr)
+		if err != nil {
+			lastErr = err
+			c.rotateTarget(addr)
+		} else {
+			callCtx, cancel := c.withCallTimeout(ctx)
+			callErr := fn(callCtx, conn)
+			cancel()
+			if callErr == nil {
+				return nil
+			}
+			lastErr = callErr
+			if !isRetryableRPCError(callErr) {
+				return callErr
+			}
+			c.updateLeaderFromErr(ctx, addr, callErr)
+		}
+
+		if attempt+1 == c.maxAttempts {
+			break
+		}
+		wait := c.fullJitterBackoff(attempt)
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+	return lastErr
+}
+
+func (c *Client) pickTarget() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.leaderAddr != "" {
+		return c.leaderAddr
+	}
+	addr := c.seeds[c.seedIdx%len(c.seeds)]
+	c.seedIdx++
+	return addr
+}
+
+func (c *Client) rotateTarget(failedAddr string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.leaderAddr == failedAddr {
+		c.leaderAddr = ""
+	}
+	c.seedIdx++
+}
+
+func (c *Client) candidateAddrs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	seen := make(map[string]struct{}, len(c.seeds)+1)
+	out := make([]string, 0, len(c.seeds)+1)
+	if c.leaderAddr != "" {
+		seen[c.leaderAddr] = struct{}{}
+		out = append(out, c.leaderAddr)
+	}
+	for _, s := range c.seeds {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (c *Client) updateLeaderFromErr(ctx context.Context, failedAddr string, err error) {
+	st, ok := status.FromError(err)
+	if ok && st.Code() == codes.FailedPrecondition {
+		for _, det := range st.Details() {
+			hint, isHint := det.(*raftkvv1.LeaderHint)
+			if !isHint {
+				continue
+			}
+			if hint.GetLeaderClientAddr() != "" {
+				c.mu.Lock()
+				c.leaderAddr = hint.GetLeaderClientAddr()
+				if hint.GetLeaderId() != "" {
+					c.nodeAddrs[hint.GetLeaderId()] = hint.GetLeaderClientAddr()
+				}
+				c.mu.Unlock()
+				return
+			}
+			if hint.GetLeaderId() != "" {
+				c.mu.Lock()
+				knownAddr := c.nodeAddrs[hint.GetLeaderId()]
+				c.mu.Unlock()
+				if knownAddr != "" {
+					c.mu.Lock()
+					c.leaderAddr = knownAddr
+					c.mu.Unlock()
+					return
+				}
+			}
+		}
+	}
+
+	// Probe seeds briefly so unknown node_id hints or leader failures discover the new leader.
+	c.rotateTarget(failedAddr)
+	probeCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	for _, s := range c.seeds {
+		if s == failedAddr {
+			continue
+		}
+		resp, sErr := c.statusFromAddr(probeCtx, s)
+		if sErr == nil && (resp.GetRole() == "leader" || resp.GetLeaderClientAddr() != "") {
+			return
+		}
+	}
+}
+
+func (c *Client) fullJitterBackoff(attempt int) time.Duration {
+	ceiling := c.baseBackoff << min(attempt, 10)
+	if ceiling > c.maxBackoff || ceiling <= 0 {
+		ceiling = c.maxBackoff
+	}
+	c.rngMu.Lock()
+	jitter := time.Duration(c.rng.Int64N(int64(ceiling) + 1))
+	c.rngMu.Unlock()
+	return jitter
+}
+
+func (c *Client) withCallTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok || c.rpcTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, c.rpcTimeout)
+}
+
+func (c *Client) connForAddr(addr string) (*grpc.ClientConn, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, errors.New("client: closed")
+	}
+	if conn, ok := c.conns[addr]; ok {
+		return conn, nil
+	}
+	opts := make([]grpc.DialOption, 0, 2+len(c.extraOpts))
+	opts = append(opts, grpc.WithTransportCredentials(c.dialCreds))
+	if c.perRPCCreds != nil {
+		opts = append(opts, grpc.WithPerRPCCredentials(c.perRPCCreds))
+	}
+	opts = append(opts, c.extraOpts...)
+	conn, err := grpc.NewClient(addr, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("client: dial %s: %w", addr, err)
+	}
+	c.conns[addr] = conn
+	return conn, nil
+}
+
+func isRetryableRPCError(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return true
+	}
+	switch st.Code() {
+	case codes.Unavailable, codes.FailedPrecondition, codes.DeadlineExceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+func randomUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%s-%s-%s-%s-%s",
+		hex.EncodeToString(b[0:4]),
+		hex.EncodeToString(b[4:6]),
+		hex.EncodeToString(b[6:8]),
+		hex.EncodeToString(b[8:10]),
+		hex.EncodeToString(b[10:16]),
+	), nil
+}

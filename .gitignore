@@ -1,0 +1,39 @@
+# Binaries and build artifacts
+/bin/
+/raftkv
+/raftkv-server
+/raftkv-bench
+*.exe
+*.test
+*.out
+
+# Data, WAL, snapshots, and runtime state
+/data/
+*.log
+*.snap
+*.tmp
+
+# TLS certificates and auth tokens
+/certs/
+*.pem
+*.key
+*.crt
+*.csr
+*.srl
+tokens.txt
+
+# Coverage, profiling, and test artifacts
+coverage.out
+coverage.html
+*.prof
+*.pprof
+porcupine-*.html
+testdata/fuzz/
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

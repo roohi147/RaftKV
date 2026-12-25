@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: raftkv
+    static_configs:
+      - targets:
+          - n1:9001
+          - n2:9001
+          - n3:9001
+          - n4:9001
+          - n5:9001

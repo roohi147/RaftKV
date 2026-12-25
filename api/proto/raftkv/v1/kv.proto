@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package raftkv.v1;
+
+option go_package = "github.com/roohi147/raftkv/gen/raftkv/v1;raftkvv1";
+
+message LeaderHint {
+  string leader_id = 1;
+  string leader_client_addr = 2;
+}
+
+message PutRequest {
+  string key = 1;
+  bytes value = 2;
+  string client_id = 3;
+  uint64 seq = 4;
+}
+
+message PutResponse {
+  bool deduplicated = 1;
+}
+
+message GetRequest {
+  string key = 1;
+}
+
+message GetResponse {
+  bytes value = 1;
+  bool found = 2;
+}
+
+message DeleteRequest {
+  string key = 1;
+  string client_id = 2;
+  uint64 seq = 3;
+}
+
+message DeleteResponse {
+  bool deleted = 1;
+  bool deduplicated = 2;
+}
+
+message CompareAndSwapRequest {
+  string key = 1;
+  bytes expected_value = 2;
+  bool expected_present = 3;
+  bytes new_value = 4;
+  string client_id = 5;
+  uint64 seq = 6;
+}
+
+message CompareAndSwapResponse {
+  bool swapped = 1;
+  bool key_exists = 2;
+  bytes current_value = 3;
+  bool deduplicated = 4;
+}
+
+service KVService {
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc CompareAndSwap(CompareAndSwapRequest) returns (CompareAndSwapResponse);
+}

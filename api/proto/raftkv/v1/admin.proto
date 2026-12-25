@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package raftkv.v1;
+
+option go_package = "github.com/roohi147/raftkv/gen/raftkv/v1;raftkvv1";
+
+import "raftkv/v1/raft.proto";
+
+message StatusRequest {}
+
+message StatusResponse {
+  string node_id = 1;
+  string role = 2;
+  uint64 term = 3;
+  string leader_id = 4;
+  string leader_client_addr = 5;
+  uint64 commit_index = 6;
+  uint64 applied_index = 7;
+  uint64 last_log_index = 8;
+  uint64 last_log_term = 9;
+  repeated Member members = 10;
+}
+
+message AddNodeRequest {
+  string node_id = 1;
+  string raft_addr = 2;
+  bool as_learner = 3;
+}
+
+message AddNodeResponse {
+  repeated Member members = 1;
+}
+
+message RemoveNodeRequest {
+  string node_id = 1;
+}
+
+message RemoveNodeResponse {
+  repeated Member members = 1;
+}
+
+message TransferLeadershipRequest {
+  string target_id = 1;
+}
+
+message TransferLeadershipResponse {
+  string new_leader_id = 1;
+}
+
+message TriggerSnapshotRequest {}
+
+message TriggerSnapshotResponse {
+  uint64 index = 1;
+  uint64 term = 2;
+}
+
+message BackupRequest {}
+
+message BackupResponse {
+  uint64 index = 1;
+  uint64 term = 2;
+  bytes chunk = 3;
+  uint64 offset = 4;
+  bool done = 5;
+}
+
+service AdminService {
+  rpc Status(StatusRequest) returns (StatusResponse);
+  rpc AddNode(AddNodeRequest) returns (AddNodeResponse);
+  rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse);
+  rpc TransferLeadership(TransferLeadershipRequest) returns (TransferLeadershipResponse);
+  rpc TriggerSnapshot(TriggerSnapshotRequest) returns (TriggerSnapshotResponse);
+  rpc Backup(BackupRequest) returns (stream BackupResponse);
+}

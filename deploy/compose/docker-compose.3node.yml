@@ -1,0 +1,124 @@
+services:
+  n1:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    container_name: raftkv-n1
+    hostname: n1
+    command:
+      - --node-id=n1
+      - --raft-addr=:7001
+      - --client-addr=:8001
+      - --admin-addr=:9001
+      - --peers=n1=n1:7001,n2=n2:7001,n3=n3:7001
+      - --client-peers=n1=n1:8001,n2=n2:8001,n3=n3:8001
+      - --data-dir=/var/lib/raftkv/data
+      - --bootstrap
+      - --fsync=batch
+      - --insecure-dev
+    ports:
+      - "8001:8001"
+      - "9001:9001"
+    volumes:
+      - raftkv-n1-data:/var/lib/raftkv/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/raftkv", "--addrs=127.0.0.1:8001", "--insecure-dev", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - raftkv-net
+
+  n2:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    container_name: raftkv-n2
+    hostname: n2
+    command:
+      - --node-id=n2
+      - --raft-addr=:7001
+      - --client-addr=:8001
+      - --admin-addr=:9001
+      - --peers=n1=n1:7001,n2=n2:7001,n3=n3:7001
+      - --client-peers=n1=n1:8001,n2=n2:8001,n3=n3:8001
+      - --data-dir=/var/lib/raftkv/data
+      - --bootstrap
+      - --fsync=batch
+      - --insecure-dev
+    ports:
+      - "8002:8001"
+      - "9002:9001"
+    volumes:
+      - raftkv-n2-data:/var/lib/raftkv/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/raftkv", "--addrs=127.0.0.1:8001", "--insecure-dev", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - raftkv-net
+
+  n3:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    container_name: raftkv-n3
+    hostname: n3
+    command:
+      - --node-id=n3
+      - --raft-addr=:7001
+      - --client-addr=:8001
+      - --admin-addr=:9001
+      - --peers=n1=n1:7001,n2=n2:7001,n3=n3:7001
+      - --client-peers=n1=n1:8001,n2=n2:8001,n3=n3:8001
+      - --data-dir=/var/lib/raftkv/data
+      - --bootstrap
+      - --fsync=batch
+      - --insecure-dev
+    ports:
+      - "8003:8001"
+      - "9003:9001"
+    volumes:
+      - raftkv-n3-data:/var/lib/raftkv/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/raftkv", "--addrs=127.0.0.1:8001", "--insecure-dev", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - raftkv-net
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: raftkv-prometheus
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - raftkv-prom-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - raftkv-net
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: raftkv-grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    ports:
+      - "3000:3000"
+    volumes:
+      - ../grafana/dashboard.json:/var/lib/grafana/dashboards/raftkv.json:ro
+    networks:
+      - raftkv-net
+
+volumes:
+  raftkv-n1-data:
+  raftkv-n2-data:
+  raftkv-n3-data:
+  raftkv-prom-data:
+
+networks:
+  raftkv-net:
+    driver: bridge

@@ -1,0 +1,114 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/roohi147/raftkv/internal/config"
+	"github.com/roohi147/raftkv/internal/server"
+)
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := lis.Addr().String()
+	require.NoError(t, lis.Close())
+	return addr
+}
+
+func TestCLISingleNodeRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	raftAddr := freeAddr(t)
+	clientAddr := freeAddr(t)
+	adminAddr := freeAddr(t)
+
+	cfg := config.Config{
+		NodeID:             "n1",
+		RaftAddr:           raftAddr,
+		ClientAddr:         clientAddr,
+		AdminAddr:          adminAddr,
+		Peers:              []string{"n1=" + raftAddr},
+		DataDir:            filepath.Join(t.TempDir(), "n1"),
+		Bootstrap:          true,
+		HeartbeatInterval:  30 * time.Millisecond,
+		ElectionTimeoutMin: 180 * time.Millisecond,
+		ElectionTimeoutMax: 360 * time.Millisecond,
+		SnapshotThreshold:  10000,
+		SnapshotRetain:     2,
+		WALSegmentSize:     4 * 1024 * 1024,
+		Fsync:              "batch",
+		MaxAppendEntries:   64,
+		MaxInflightAppends: 8,
+		RaftRPCTimeout:     config.DefaultRaftRPCTimeout,
+		RequestTimeout:     3 * time.Second,
+		MaxKeyBytes:        1024,
+		MaxValueBytes:      1024 * 1024,
+		InsecureDev:        true,
+		TLS:                config.TLSConfig{Enabled: false},
+		LogLevel:           "warn",
+		LogFormat:          "json",
+	}
+	require.NoError(t, cfg.Validate())
+
+	rt, err := server.NewNodeRuntime(server.RuntimeOptions{Config: cfg})
+	require.NoError(t, err)
+	require.NoError(t, rt.Start())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		require.NoError(t, rt.Stop(ctx))
+	})
+
+	require.Eventually(t, func() bool {
+		st, stErr := rt.RaftNode().Status(context.Background())
+		return stErr == nil && st.Role.String() == "leader"
+	}, 3*time.Second, 20*time.Millisecond)
+
+	runCLI := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		cmd := newRootCmd(&out, &errBuf)
+		full := append([]string{"--addrs", clientAddr, "--insecure-dev", "--json"}, args...)
+		cmd.SetArgs(full)
+		runErr := cmd.Execute()
+		return out.String(), runErr
+	}
+
+	out, err := runCLI("put", "hello", "world")
+	require.NoError(t, err)
+	var putJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &putJSON))
+	require.Equal(t, true, putJSON["ok"])
+
+	out, err = runCLI("get", "hello")
+	require.NoError(t, err)
+	var getJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &getJSON))
+	require.Equal(t, "world", getJSON["value"])
+
+	out, err = runCLI("cas", "hello", "world", "universe")
+	require.NoError(t, err)
+	var casJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &casJSON))
+	require.Equal(t, true, casJSON["swapped"])
+
+	_, err = runCLI("status")
+	require.NoError(t, err)
+
+	_, err = runCLI("members")
+	require.NoError(t, err)
+
+	out, err = runCLI("delete", "hello")
+	require.NoError(t, err)
+	var delJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &delJSON))
+	require.Equal(t, true, delJSON["deleted"])
+}
