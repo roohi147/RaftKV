@@ -77,6 +77,9 @@ var (
 
 	// ErrStorageFailure indicates a fatal persistence error that fail-stopped the node.
 	ErrStorageFailure = errors.New("raft: storage failure")
+
+	// ErrSnapshotDeferred indicates compaction was delayed because an InstallSnapshot transfer is active.
+	ErrSnapshotDeferred = errors.New("raft: snapshot deferred while InstallSnapshot transfer is active")
 )
 
 // ConfigChangeOp identifies a single-server membership operation (Dissertation §4.1).
@@ -138,6 +141,7 @@ type Config struct {
 	MaxAppendEntries   int
 	MaxAppendBytes     int
 	MaxInflightAppends int
+	SnapshotThreshold  uint64
 	Seed               int64
 	Clock              clock.Clock
 	Transport          transport.Transport

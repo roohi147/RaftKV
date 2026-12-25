@@ -68,7 +68,7 @@ func (n *Node) handleConfigChange(m configChangeInbound) {
 		delete(n.nextIndex, m.cc.NodeID)
 		delete(n.matchIndex, m.cc.NodeID)
 		delete(n.inflight, m.cc.NodeID)
-		delete(n.snapInflight, m.cc.NodeID)
+		n.cancelSnapshot(m.cc.NodeID)
 		delete(n.lastPeerAck, m.cc.NodeID)
 		if m.cc.NodeID == n.cfg.ID {
 			n.pendingSelfRemove = idx

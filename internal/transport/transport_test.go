@@ -1,7 +1,10 @@
 package transport
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -228,4 +231,33 @@ func TestGRPCTransportRoundTripAndStreamingSnapshot(t *testing.T) {
 	g1.RemovePeer("n2")
 	_, err = g1.SendRequestVote(ctx, "n2", &raftkvv1.RequestVoteRequest{Term: 13})
 	require.ErrorIs(t, err, ErrPeerNotFound)
+}
+
+func TestGRPCTransportOversizedSnapshotLogsError(t *testing.T) {
+	t.Parallel()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	h := &mockHandler{}
+	g, err := NewGRPC(GRPCOptions{
+		ListenAddr: "127.0.0.1:0",
+		Handler:    h,
+		Logger:     logger,
+	})
+	require.NoError(t, err)
+	g.maxSnapBytes = 1024
+	require.NoError(t, g.Start())
+	defer func() { require.NoError(t, g.Stop()) }()
+
+	g.AddPeer("self", g.Addr())
+	_, err = g.SendInstallSnapshot(context.Background(), "self", &raftkvv1.InstallSnapshotRequest{
+		Term:              1,
+		LeaderId:          "n1",
+		LastIncludedIndex: 10,
+		LastIncludedTerm:  1,
+		Data:              bytes.Repeat([]byte("A"), 2048),
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds max")
+	require.True(t, strings.Contains(logBuf.String(), "512 MiB stream limit"))
 }

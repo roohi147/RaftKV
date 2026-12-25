@@ -135,6 +135,8 @@ Precedence order: **CLI flags > environment variables (`RAFTKV_*`) > YAML file (
 | `max_inflight_appends` | `64` | Per-follower pipelining limit |
 | `raft_rpc_timeout` | `120ms` | Timeout for heartbeats and vote RPCs |
 | `raft_append_timeout` | `2s` | Timeout for `AppendEntries` RPCs carrying log entries |
+| `snapshot_progress_timeout` | `10s` | Max idle gap between accepted `InstallSnapshot` chunks before cancelling |
+| `snapshot_install_timeout` | `60s` | Max wait for a follower to save a snapshot after the final chunk |
 | `request_timeout` | `5s` | Default client request deadline |
 | `max_key_bytes` / `max_value_bytes` | `1024` / `1MiB` | Enforced with `InvalidArgument` |
 | `tls.enabled` | `true` | Disabled only via explicit `--insecure-dev` |

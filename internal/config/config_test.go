@@ -239,10 +239,29 @@ raft_append_timeout: 3s
 	}{
 		{[]string{"--node-id", "n1", "--insecure-dev", "--max-append-bytes", "0"}, "max_append_bytes must be > 0"},
 		{[]string{"--node-id", "n1", "--insecure-dev", "--raft-append-timeout", "0s"}, "raft_append_timeout must be > 0"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--snapshot-progress-timeout", "0s"}, "snapshot_progress_timeout must be > 0"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--snapshot-install-timeout", "0s"}, "snapshot_install_timeout must be > 0"},
 		{[]string{"--node-id", "n1", "--insecure-dev", "--max-value-bytes", "1073741824"}, "exceed maximum gRPC frame size"},
 	} {
-		_, err := Load(tc.args, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), tc.want)
+		_, loadErr := Load(tc.args, nil)
+		require.Error(t, loadErr)
+		require.Contains(t, loadErr.Error(), tc.want)
 	}
+
+	// Snapshot timeout defaults and env/flag overrides.
+	require.Equal(t, DefaultSnapshotProgressTimeout, cfgDef.SnapshotProgressTimeout)
+	require.Equal(t, DefaultSnapshotInstallTimeout, cfgDef.SnapshotInstallTimeout)
+
+	cfgSnap, err := Load(
+		[]string{"--node-id", "n1", "--insecure-dev", "--snapshot-install-timeout", "90s"},
+		func(k string) string {
+			if k == "RAFTKV_SNAPSHOT_PROGRESS_TIMEOUT" {
+				return "15s"
+			}
+			return ""
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, cfgSnap.SnapshotProgressTimeout)
+	require.Equal(t, 90*time.Second, cfgSnap.SnapshotInstallTimeout)
 }

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,24 +20,32 @@ import (
 	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
 )
 
-const maxStreamSnapshotBytes = 512 * 1024 * 1024 // 512 MiB
+const (
+	maxStreamSnapshotBytes         = 512 * 1024 * 1024 // 512 MiB
+	defaultSnapshotProgressTimeout = 10 * time.Second
+	defaultSnapshotInstallTimeout  = 60 * time.Second
+)
 
 // GRPCOptions configures a gRPC-backed Raft Transport.
 type GRPCOptions struct {
-	ListenAddr      string
-	Peers           map[string]string
-	Handler         Handler
-	ServerCreds     credentials.TransportCredentials
-	DialCreds       credentials.TransportCredentials
-	MaxRecvMsgBytes int
-	MaxSendMsgBytes int
+	ListenAddr              string
+	Peers                   map[string]string
+	Handler                 Handler
+	ServerCreds             credentials.TransportCredentials
+	DialCreds               credentials.TransportCredentials
+	MaxRecvMsgBytes         int
+	MaxSendMsgBytes         int
+	SnapshotProgressTimeout time.Duration
+	SnapshotInstallTimeout  time.Duration
+	Logger                  *slog.Logger
 }
 
 // GRPCTransport implements Transport over gRPC with client-streaming InstallSnapshot.
 type GRPCTransport struct {
 	raftkvv1.UnimplementedRaftServiceServer
 
-	opts GRPCOptions
+	opts         GRPCOptions
+	maxSnapBytes int // defaults to maxStreamSnapshotBytes (512 MiB); overridden only in tests
 
 	mu      sync.RWMutex
 	peers   map[string]string
@@ -56,15 +66,25 @@ func NewGRPC(opts GRPCOptions) (*GRPCTransport, error) {
 	if opts.Handler == nil {
 		return nil, errors.New("transport: Handler is required")
 	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.SnapshotProgressTimeout <= 0 {
+		opts.SnapshotProgressTimeout = defaultSnapshotProgressTimeout
+	}
+	if opts.SnapshotInstallTimeout <= 0 {
+		opts.SnapshotInstallTimeout = defaultSnapshotInstallTimeout
+	}
 	peersCopy := make(map[string]string, len(opts.Peers))
 	for k, v := range opts.Peers {
 		peersCopy[k] = v
 	}
 	return &GRPCTransport{
-		opts:    opts,
-		peers:   peersCopy,
-		conns:   make(map[string]*grpc.ClientConn),
-		clients: make(map[string]raftkvv1.RaftServiceClient),
+		opts:         opts,
+		maxSnapBytes: maxStreamSnapshotBytes,
+		peers:        peersCopy,
+		conns:        make(map[string]*grpc.ClientConn),
+		clients:      make(map[string]raftkvv1.RaftServiceClient),
 	}, nil
 }
 
@@ -257,19 +277,88 @@ func (g *GRPCTransport) SendAppendEntries(ctx context.Context, peerID string, re
 	return cl.AppendEntries(ctx, req)
 }
 
-// SendInstallSnapshot streams req.Data to peerID in InstallSnapshotChunkSize (1 MiB) chunks.
+// SendInstallSnapshot streams req.Data to peerID in InstallSnapshotChunkSize (1 MiB) chunks,
+// cancelling if chunk progress stalls beyond SnapshotProgressTimeout or if follower installation
+// exceeds SnapshotInstallTimeout after the final chunk.
 func (g *GRPCTransport) SendInstallSnapshot(ctx context.Context, peerID string, req *raftkvv1.InstallSnapshotRequest) (*raftkvv1.InstallSnapshotResponse, error) {
+	data := req.GetData()
+	total := len(data)
+	maxBytes := g.maxSnapBytes
+	if maxBytes <= 0 {
+		maxBytes = maxStreamSnapshotBytes
+	}
+	if total > maxBytes {
+		g.opts.Logger.Error("transport: snapshot exceeds 512 MiB stream limit",
+			"peer", peerID,
+			"snapshot_index", req.GetLastIncludedIndex(),
+			"size_bytes", total,
+			"max_bytes", maxBytes,
+		)
+		return nil, status.Errorf(codes.InvalidArgument, "snapshot size %d exceeds max %d", total, maxBytes)
+	}
+
 	cl, err := g.getClient(peerID)
 	if err != nil {
 		return nil, err
 	}
-	stream, err := cl.InstallSnapshot(ctx)
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	progressCh := make(chan struct{}, 1)
+	installPhaseCh := make(chan struct{})
+	watchdogDone := make(chan struct{})
+	go func() {
+		defer close(watchdogDone)
+		timer := time.NewTimer(g.opts.SnapshotProgressTimeout)
+		defer timer.Stop()
+		inInstallPhase := false
+		for {
+			select {
+			case <-streamCtx.Done():
+				return
+			case <-progressCh:
+				if !inInstallPhase {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(g.opts.SnapshotProgressTimeout)
+				}
+			case <-installPhaseCh:
+				if !inInstallPhase {
+					inInstallPhase = true
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(g.opts.SnapshotInstallTimeout)
+				}
+			case <-timer.C:
+				cancelStream()
+				return
+			}
+		}
+	}()
+	defer func() {
+		cancelStream()
+		<-watchdogDone
+	}()
+
+	stream, err := cl.InstallSnapshot(streamCtx)
 	if err != nil {
 		return nil, err
 	}
 
-	data := req.GetData()
-	total := len(data)
+	notifyProgress := func() {
+		select {
+		case progressCh <- struct{}{}:
+		default:
+		}
+	}
+
 	if total == 0 {
 		if serr := stream.Send(&raftkvv1.InstallSnapshotRequest{
 			Term:              req.GetTerm(),
@@ -281,8 +370,13 @@ func (g *GRPCTransport) SendInstallSnapshot(ctx context.Context, peerID string, 
 			Data:              nil,
 			Done:              true,
 		}); serr != nil {
+			if errors.Is(serr, io.EOF) {
+				close(installPhaseCh)
+				return stream.CloseAndRecv()
+			}
 			return nil, serr
 		}
+		close(installPhaseCh)
 		return stream.CloseAndRecv()
 	}
 
@@ -304,9 +398,15 @@ func (g *GRPCTransport) SendInstallSnapshot(ctx context.Context, peerID string, 
 			chunk.Membership = req.GetMembership()
 		}
 		if serr := stream.Send(chunk); serr != nil {
+			if errors.Is(serr, io.EOF) {
+				close(installPhaseCh)
+				return stream.CloseAndRecv()
+			}
 			return nil, serr
 		}
+		notifyProgress()
 	}
+	close(installPhaseCh)
 	return stream.CloseAndRecv()
 }
 
@@ -355,8 +455,17 @@ func (g *GRPCTransport) InstallSnapshot(stream grpc.ClientStreamingServer[raftkv
 		if buf.Len() < 0 || chunk.GetOffset() != uint64(buf.Len()) { //nolint:gosec // bytes.Buffer.Len is always >= 0
 			return status.Errorf(codes.InvalidArgument, "unexpected snapshot chunk offset %d (expected %d)", chunk.GetOffset(), buf.Len())
 		}
-		if buf.Len()+len(chunk.GetData()) > maxStreamSnapshotBytes {
-			return status.Errorf(codes.InvalidArgument, "snapshot exceeds max size %d", maxStreamSnapshotBytes)
+		maxRecvBytes := g.maxSnapBytes
+		if maxRecvBytes <= 0 {
+			maxRecvBytes = maxStreamSnapshotBytes
+		}
+		if buf.Len()+len(chunk.GetData()) > maxRecvBytes {
+			g.opts.Logger.Error("transport: incoming snapshot exceeds 512 MiB stream limit",
+				"snapshot_index", first.GetLastIncludedIndex(),
+				"accumulated_bytes", buf.Len()+len(chunk.GetData()),
+				"max_bytes", maxRecvBytes,
+			)
+			return status.Errorf(codes.InvalidArgument, "snapshot exceeds max size %d", maxRecvBytes)
 		}
 		buf.Write(chunk.GetData())
 		if chunk.GetDone() {

@@ -49,6 +49,10 @@ const (
 	DefaultRaftRPCTimeout = 120 * time.Millisecond
 	// DefaultRaftAppendTimeout is the default timeout for AppendEntries RPCs carrying entries.
 	DefaultRaftAppendTimeout = 2 * time.Second
+	// DefaultSnapshotProgressTimeout is the max idle gap between InstallSnapshot chunks.
+	DefaultSnapshotProgressTimeout = 10 * time.Second
+	// DefaultSnapshotInstallTimeout is the deadline for a follower to save a snapshot after the final chunk.
+	DefaultSnapshotInstallTimeout = 60 * time.Second
 	// DefaultMaxKeyBytes is the maximum allowed key size.
 	DefaultMaxKeyBytes = 1024
 	// DefaultMaxValueBytes is 1 MiB.
@@ -84,36 +88,38 @@ type AuthConfig struct {
 
 // Config holds all runtime settings for a raftkv-server node.
 type Config struct {
-	ConfigFile         string        `yaml:"-"`
-	NodeID             string        `yaml:"node_id"`
-	RaftAddr           string        `yaml:"raft_addr"`
-	ClientAddr         string        `yaml:"client_addr"`
-	AdminAddr          string        `yaml:"admin_addr"`
-	Peers              []string      `yaml:"peers"`
-	ClientPeers        []string      `yaml:"client_peers"`
-	DataDir            string        `yaml:"data_dir"`
-	Bootstrap          bool          `yaml:"bootstrap"`
-	HeartbeatInterval  time.Duration `yaml:"heartbeat_interval"`
-	ElectionTimeoutMin time.Duration `yaml:"election_timeout_min"`
-	ElectionTimeoutMax time.Duration `yaml:"election_timeout_max"`
-	SnapshotThreshold  uint64        `yaml:"snapshot_threshold"`
-	SnapshotRetain     int           `yaml:"snapshot_retain"`
-	WALSegmentSize     int64         `yaml:"wal_segment_size"`
-	Fsync              string        `yaml:"fsync"`
-	MaxAppendEntries   int           `yaml:"max_append_entries"`
-	MaxAppendBytes     int           `yaml:"max_append_bytes"`
-	MaxInflightAppends int           `yaml:"max_inflight_appends"`
-	RaftRPCTimeout     time.Duration `yaml:"raft_rpc_timeout"`
-	RaftAppendTimeout  time.Duration `yaml:"raft_append_timeout"`
-	RequestTimeout     time.Duration `yaml:"request_timeout"`
-	MaxKeyBytes        int           `yaml:"max_key_bytes"`
-	MaxValueBytes      int           `yaml:"max_value_bytes"`
-	InsecureDev        bool          `yaml:"-"`
-	TLS                TLSConfig     `yaml:"tls"`
-	Auth               AuthConfig    `yaml:"auth"`
-	LogLevel           string        `yaml:"log_level"`
-	LogFormat          string        `yaml:"log_format"`
-	RestoreFile        string        `yaml:"-"`
+	ConfigFile              string        `yaml:"-"`
+	NodeID                  string        `yaml:"node_id"`
+	RaftAddr                string        `yaml:"raft_addr"`
+	ClientAddr              string        `yaml:"client_addr"`
+	AdminAddr               string        `yaml:"admin_addr"`
+	Peers                   []string      `yaml:"peers"`
+	ClientPeers             []string      `yaml:"client_peers"`
+	DataDir                 string        `yaml:"data_dir"`
+	Bootstrap               bool          `yaml:"bootstrap"`
+	HeartbeatInterval       time.Duration `yaml:"heartbeat_interval"`
+	ElectionTimeoutMin      time.Duration `yaml:"election_timeout_min"`
+	ElectionTimeoutMax      time.Duration `yaml:"election_timeout_max"`
+	SnapshotThreshold       uint64        `yaml:"snapshot_threshold"`
+	SnapshotRetain          int           `yaml:"snapshot_retain"`
+	WALSegmentSize          int64         `yaml:"wal_segment_size"`
+	Fsync                   string        `yaml:"fsync"`
+	MaxAppendEntries        int           `yaml:"max_append_entries"`
+	MaxAppendBytes          int           `yaml:"max_append_bytes"`
+	MaxInflightAppends      int           `yaml:"max_inflight_appends"`
+	RaftRPCTimeout          time.Duration `yaml:"raft_rpc_timeout"`
+	RaftAppendTimeout       time.Duration `yaml:"raft_append_timeout"`
+	SnapshotProgressTimeout time.Duration `yaml:"snapshot_progress_timeout"`
+	SnapshotInstallTimeout  time.Duration `yaml:"snapshot_install_timeout"`
+	RequestTimeout          time.Duration `yaml:"request_timeout"`
+	MaxKeyBytes             int           `yaml:"max_key_bytes"`
+	MaxValueBytes           int           `yaml:"max_value_bytes"`
+	InsecureDev             bool          `yaml:"-"`
+	TLS                     TLSConfig     `yaml:"tls"`
+	Auth                    AuthConfig    `yaml:"auth"`
+	LogLevel                string        `yaml:"log_level"`
+	LogFormat               string        `yaml:"log_format"`
+	RestoreFile             string        `yaml:"-"`
 
 	ParsedPeers       []Peer `yaml:"-"`
 	ParsedClientPeers []Peer `yaml:"-"`
@@ -122,27 +128,29 @@ type Config struct {
 // Default returns a Config populated with spec defaults (§5.1).
 func Default() Config {
 	return Config{
-		RaftAddr:           DefaultRaftAddr,
-		ClientAddr:         DefaultClientAddr,
-		AdminAddr:          DefaultAdminAddr,
-		HeartbeatInterval:  DefaultHeartbeatInterval,
-		ElectionTimeoutMin: DefaultElectionTimeoutMin,
-		ElectionTimeoutMax: DefaultElectionTimeoutMax,
-		SnapshotThreshold:  DefaultSnapshotThreshold,
-		SnapshotRetain:     DefaultSnapshotRetain,
-		WALSegmentSize:     DefaultWALSegmentSize,
-		Fsync:              DefaultFsyncPolicy,
-		MaxAppendEntries:   DefaultMaxAppendEntries,
-		MaxAppendBytes:     DefaultMaxAppendBytes,
-		MaxInflightAppends: DefaultMaxInflightAppends,
-		RaftRPCTimeout:     DefaultRaftRPCTimeout,
-		RaftAppendTimeout:  DefaultRaftAppendTimeout,
-		RequestTimeout:     DefaultRequestTimeout,
-		MaxKeyBytes:        DefaultMaxKeyBytes,
-		MaxValueBytes:      DefaultMaxValueBytes,
-		TLS:                TLSConfig{Enabled: true},
-		LogLevel:           DefaultLogLevel,
-		LogFormat:          DefaultLogFormat,
+		RaftAddr:                DefaultRaftAddr,
+		ClientAddr:              DefaultClientAddr,
+		AdminAddr:               DefaultAdminAddr,
+		HeartbeatInterval:       DefaultHeartbeatInterval,
+		ElectionTimeoutMin:      DefaultElectionTimeoutMin,
+		ElectionTimeoutMax:      DefaultElectionTimeoutMax,
+		SnapshotThreshold:       DefaultSnapshotThreshold,
+		SnapshotRetain:          DefaultSnapshotRetain,
+		WALSegmentSize:          DefaultWALSegmentSize,
+		Fsync:                   DefaultFsyncPolicy,
+		MaxAppendEntries:        DefaultMaxAppendEntries,
+		MaxAppendBytes:          DefaultMaxAppendBytes,
+		MaxInflightAppends:      DefaultMaxInflightAppends,
+		RaftRPCTimeout:          DefaultRaftRPCTimeout,
+		RaftAppendTimeout:       DefaultRaftAppendTimeout,
+		SnapshotProgressTimeout: DefaultSnapshotProgressTimeout,
+		SnapshotInstallTimeout:  DefaultSnapshotInstallTimeout,
+		RequestTimeout:          DefaultRequestTimeout,
+		MaxKeyBytes:             DefaultMaxKeyBytes,
+		MaxValueBytes:           DefaultMaxValueBytes,
+		TLS:                     TLSConfig{Enabled: true},
+		LogLevel:                DefaultLogLevel,
+		LogFormat:               DefaultLogFormat,
 	}
 }
 
@@ -245,6 +253,12 @@ func (c *Config) Validate() error {
 	}
 	if c.RaftAppendTimeout <= 0 {
 		return errors.New("config: raft_append_timeout must be > 0")
+	}
+	if c.SnapshotProgressTimeout <= 0 {
+		return errors.New("config: snapshot_progress_timeout must be > 0")
+	}
+	if c.SnapshotInstallTimeout <= 0 {
+		return errors.New("config: snapshot_install_timeout must be > 0")
 	}
 	if c.RequestTimeout <= 0 {
 		return errors.New("config: request_timeout must be > 0")
@@ -421,6 +435,8 @@ func applyEnvDurations(cfg *Config, getenv func(string) string) error {
 		{"RAFTKV_ELECTION_TIMEOUT_MAX", &cfg.ElectionTimeoutMax},
 		{"RAFTKV_RAFT_RPC_TIMEOUT", &cfg.RaftRPCTimeout},
 		{"RAFTKV_RAFT_APPEND_TIMEOUT", &cfg.RaftAppendTimeout},
+		{"RAFTKV_SNAPSHOT_PROGRESS_TIMEOUT", &cfg.SnapshotProgressTimeout},
+		{"RAFTKV_SNAPSHOT_INSTALL_TIMEOUT", &cfg.SnapshotInstallTimeout},
 		{"RAFTKV_REQUEST_TIMEOUT", &cfg.RequestTimeout},
 	}
 	for _, dv := range durVars {
@@ -522,6 +538,8 @@ func applyFlags(cfg *Config, args []string) error {
 	fs.IntVar(&cfg.MaxInflightAppends, "max-inflight-appends", cfg.MaxInflightAppends, "max inflight AppendEntries")
 	fs.DurationVar(&cfg.RaftRPCTimeout, "raft-rpc-timeout", cfg.RaftRPCTimeout, "Raft heartbeat and vote RPC timeout")
 	fs.DurationVar(&cfg.RaftAppendTimeout, "raft-append-timeout", cfg.RaftAppendTimeout, "Raft AppendEntries RPC timeout when carrying entries")
+	fs.DurationVar(&cfg.SnapshotProgressTimeout, "snapshot-progress-timeout", cfg.SnapshotProgressTimeout, "max time between InstallSnapshot chunk writes before cancelling")
+	fs.DurationVar(&cfg.SnapshotInstallTimeout, "snapshot-install-timeout", cfg.SnapshotInstallTimeout, "max time waiting for follower to save snapshot after final chunk")
 	fs.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "client request timeout")
 	fs.IntVar(&cfg.MaxKeyBytes, "max-key-bytes", cfg.MaxKeyBytes, "max key bytes")
 	fs.IntVar(&cfg.MaxValueBytes, "max-value-bytes", cfg.MaxValueBytes, "max value bytes")

@@ -28,9 +28,16 @@ const (
 	defaultMaxAppendEntries   = 512
 	defaultMaxAppendBytes     = 1024 * 1024
 	defaultMaxInflightAppends = 64
+	defaultSnapshotThreshold  = 10000
+	maxDeferredSnapshotBytes  = 256 * 1024 * 1024
 	appendErrWarnInterval     = 2 * time.Second
 	inboundQueueSize          = 512
 )
+
+type activeSnapTransfer struct {
+	term   uint64
+	cancel context.CancelFunc
+}
 
 type proposeWaiter struct {
 	term  uint64
@@ -75,14 +82,16 @@ type Node struct {
 	lastPeerAck       map[string]time.Time
 	appendErrStreak   map[string]int
 	lastAppendWarn    map[string]time.Time
+	lastSnapWarn      map[string]time.Time
 	nextIndex         map[string]uint64
 	matchIndex        map[string]uint64
 	inflight          map[string]int
-	snapInflight      map[string]bool
+	snapInflight      map[string]activeSnapTransfer
 	proposeWaiters    map[uint64]proposeWaiter
 	noOpIndex         uint64
 	readRound         uint64
 	pendingReads      []*pendingRead
+	maxSnapBytes      int // defaults to snapshot.MaxBodySize (512 MiB); overridden only in tests
 
 	electionTimer  clock.Timer
 	heartbeatTimer clock.Timer
@@ -229,6 +238,13 @@ type isRespMsg struct {
 	err       error
 }
 
+type snapshotHeartbeatRespMsg struct {
+	peerID  string
+	reqTerm uint64
+	resp    *raftkvv1.AppendEntriesResponse
+	err     error
+}
+
 // NewNode constructs a Raft Node, restoring persistent state from cfg.Storage.
 // Call Start() to launch the single-goroutine event loop.
 func NewNode(cfg Config) (*Node, error) {
@@ -267,6 +283,9 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	if cfg.MaxInflightAppends <= 0 {
 		cfg.MaxInflightAppends = defaultMaxInflightAppends
+	}
+	if cfg.SnapshotThreshold == 0 {
+		cfg.SnapshotThreshold = defaultSnapshotThreshold
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -331,15 +350,18 @@ func NewNode(cfg Config) (*Node, error) {
 		entries:         entries,
 		baseMembers:     baseMembers,
 		members:         cloneMembers(baseMembers),
+		pendingReads:    nil,
+		maxSnapBytes:    snapshot.MaxBodySize,
 		preVotesGranted: make(map[string]bool),
 		votesGranted:    make(map[string]bool),
 		lastPeerAck:     make(map[string]time.Time),
 		appendErrStreak: make(map[string]int),
 		lastAppendWarn:  make(map[string]time.Time),
+		lastSnapWarn:    make(map[string]time.Time),
 		nextIndex:       make(map[string]uint64),
 		matchIndex:      make(map[string]uint64),
 		inflight:        make(map[string]int),
-		snapInflight:    make(map[string]bool),
+		snapInflight:    make(map[string]activeSnapTransfer),
 		proposeWaiters:  make(map[uint64]proposeWaiter),
 		inboundCh:       make(chan any, inboundQueueSize),
 		rpcRespCh:       make(chan any, inboundQueueSize),
@@ -444,6 +466,7 @@ func (n *Node) failStop(err error) {
 	n.failProposeWaiters(wrapped)
 	n.failReadWaiters(wrapped)
 	n.failTransferWaiter(wrapped)
+	n.cancelAllSnapshots()
 	n.cancel()
 }
 
@@ -758,6 +781,7 @@ func (n *Node) run() {
 			n.failProposeWaiters(ErrNodeStopped)
 			n.failReadWaiters(ErrNodeStopped)
 			n.failTransferWaiter(ErrNodeStopped)
+			n.cancelAllSnapshots()
 			return
 		case msg := <-n.inboundCh:
 			n.dispatchInbound(msg)
@@ -948,6 +972,8 @@ func (n *Node) handleRPCResp(msg any) {
 		n.handleInstallSnapshotResp(m)
 	case readProbeRespMsg:
 		n.handleReadProbeResp(m)
+	case snapshotHeartbeatRespMsg:
+		n.handleSnapshotHeartbeatResp(m)
 	case tnRespMsg:
 		if m.err != nil && n.leadTransferee == m.peerID {
 			n.failTransferWaiter(m.err)
@@ -1094,9 +1120,10 @@ func (n *Node) becomeLeader() {
 	clear(n.nextIndex)
 	clear(n.matchIndex)
 	clear(n.inflight)
-	clear(n.snapInflight)
+	n.cancelAllSnapshots()
 	clear(n.appendErrStreak)
 	clear(n.lastAppendWarn)
+	clear(n.lastSnapWarn)
 	for _, m := range n.members {
 		if m.ID == n.cfg.ID {
 			continue
@@ -1135,7 +1162,7 @@ func (n *Node) stepDown(newTerm uint64) {
 	clear(n.preVotesGranted)
 	clear(n.votesGranted)
 	clear(n.inflight)
-	clear(n.snapInflight)
+	n.cancelAllSnapshots()
 	n.heartbeatTimer.Stop()
 	n.resetElectionTimer()
 	if changed {
@@ -1500,6 +1527,11 @@ func (n *Node) replicateToPeer(peerID string, sendHeartbeat bool) {
 		// Trigger InstallSnapshot when follower lags behind compacted log prefix (§7).
 		if nextIdx <= n.snapshotIndex {
 			n.maybeSendSnapshot(peerID)
+			// Keep sending lightweight heartbeats during long snapshot transfers so
+			// follower election timers and leader CheckQuorum acks stay alive.
+			if sendHeartbeat {
+				n.sendSnapshotHeartbeatAsync(peerID, n.currentTerm)
+			}
 			return
 		}
 
@@ -2002,10 +2034,10 @@ func (n *Node) sendAppendEntriesAsync(peerID string, reqTerm, prevIdx, lastSentI
 	if len(req.GetEntries()) > 0 {
 		timeout = n.cfg.AppendTimeout
 	}
+	ctx, cancel := context.WithTimeout(n.ctx, timeout)
 	n.rpcWg.Add(1)
 	go func() {
 		defer n.rpcWg.Done()
-		ctx, cancel := context.WithTimeout(n.ctx, timeout)
 		defer cancel()
 		start := time.Now()
 		resp, err := n.cfg.Transport.SendAppendEntries(ctx, peerID, req)
@@ -2029,11 +2061,33 @@ func (n *Node) sendAppendEntriesAsync(peerID string, reqTerm, prevIdx, lastSentI
 
 func (n *Node) handleLocalSnapshot(index uint64, body []byte) error {
 	start := time.Now()
+	maxSnap := n.maxSnapBytes
+	if maxSnap <= 0 {
+		maxSnap = snapshot.MaxBodySize
+	}
+	if len(body) > maxSnap {
+		n.cfg.Logger.Error("raft: local snapshot exceeds 512 MiB limit",
+			"node_id", n.cfg.ID,
+			"index", index,
+			"size_bytes", len(body),
+			"max_bytes", maxSnap,
+		)
+		return fmt.Errorf("raft: snapshot size %d exceeds max %d", len(body), maxSnap)
+	}
 	if index <= n.snapshotIndex {
 		return nil
 	}
 	if index > n.commitIndex {
 		return fmt.Errorf("raft: cannot snapshot uncommitted index %d > commitIndex %d", index, n.commitIndex)
+	}
+	// Avoid an endless chain of snapshots while transferring a snapshot to a lagging follower,
+	// bounded by 2x snapshot_threshold entries (or 4x MaxAppendEntries) and 256 MiB log payload
+	// so memory and WAL cannot grow unboundedly if the follower stalls permanently.
+	if len(n.snapInflight) > 0 {
+		maxDeferredEntries := max(n.cfg.SnapshotThreshold*2, uint64(n.cfg.MaxAppendEntries)*4) //nolint:gosec // MaxAppendEntries > 0 validated in NewNode
+		if uint64(len(n.entries)) <= maxDeferredEntries && n.logPayloadBytes() <= maxDeferredSnapshotBytes {
+			return ErrSnapshotDeferred
+		}
 	}
 	term, ok := n.termAt(index)
 	if !ok {
@@ -2104,7 +2158,7 @@ func (n *Node) handleInstallSnapshot(req *raftkvv1.InstallSnapshotRequest) *raft
 		clear(n.preVotesGranted)
 		clear(n.votesGranted)
 		clear(n.inflight)
-		clear(n.snapInflight)
+		n.cancelAllSnapshots()
 		n.heartbeatTimer.Stop()
 	}
 	n.setLeader(req.GetLeaderId())
@@ -2190,10 +2244,26 @@ func (n *Node) handleInstallSnapshot(req *raftkvv1.InstallSnapshotRequest) *raft
 }
 
 func (n *Node) maybeSendSnapshot(peerID string) {
-	if n.snapInflight[peerID] || n.latestSnap == nil {
+	if _, active := n.snapInflight[peerID]; active || n.latestSnap == nil {
 		return
 	}
-	n.snapInflight[peerID] = true
+	maxSnap := n.maxSnapBytes
+	if maxSnap <= 0 {
+		maxSnap = snapshot.MaxBodySize
+	}
+	if len(n.latestSnap.Body) > maxSnap {
+		n.cfg.Logger.Error("raft: cannot replicate snapshot exceeding 512 MiB limit",
+			"node_id", n.cfg.ID,
+			"term", n.currentTerm,
+			"peer", peerID,
+			"snapshot_index", n.latestSnap.Header.Index,
+			"size_bytes", len(n.latestSnap.Body),
+			"max_bytes", maxSnap,
+		)
+		return
+	}
+	ctx, cancel := context.WithCancel(n.ctx)
+	n.snapInflight[peerID] = activeSnapTransfer{term: n.currentTerm, cancel: cancel}
 	n.inflight[peerID]++
 	req := &raftkvv1.InstallSnapshotRequest{
 		Term:              n.currentTerm,
@@ -2205,19 +2275,36 @@ func (n *Node) maybeSendSnapshot(peerID string) {
 		Data:              append([]byte(nil), n.latestSnap.Body...),
 		Done:              true,
 	}
-	n.sendInstallSnapshotAsync(peerID, n.currentTerm, n.latestSnap.Header.Index, req)
+	n.sendInstallSnapshotAsync(ctx, cancel, peerID, n.currentTerm, n.latestSnap.Header.Index, req)
 }
 
 func (n *Node) handleInstallSnapshotResp(m isRespMsg) {
-	if n.role == RoleLeader && m.reqTerm == n.currentTerm {
-		n.snapInflight[m.peerID] = false
+	if tr, ok := n.snapInflight[m.peerID]; ok && tr.term == m.reqTerm {
+		tr.cancel()
+		delete(n.snapInflight, m.peerID)
 		if n.inflight[m.peerID] > 0 {
 			n.inflight[m.peerID]--
 		}
 	}
 	if m.err != nil {
+		if n.role == RoleLeader && m.reqTerm == n.currentTerm && !errors.Is(m.err, context.Canceled) {
+			now := n.cfg.Clock.Now()
+			lastWarn, hasWarned := n.lastSnapWarn[m.peerID]
+			if !hasWarned || now.Sub(lastWarn) >= appendErrWarnInterval {
+				n.lastSnapWarn[m.peerID] = now
+				n.cfg.Logger.Warn("raft: InstallSnapshot RPC failed",
+					"node_id", n.cfg.ID,
+					"term", n.currentTerm,
+					"role", n.role.String(),
+					"peer", m.peerID,
+					"snapshot_index", m.snapIndex,
+					"err", m.err,
+				)
+			}
+		}
 		return
 	}
+	delete(n.lastSnapWarn, m.peerID)
 	resp := m.resp
 	if resp.GetTerm() > n.currentTerm {
 		n.stepDown(resp.GetTerm())
@@ -2237,11 +2324,10 @@ func (n *Node) handleInstallSnapshotResp(m isRespMsg) {
 	n.replicateToPeer(m.peerID, false)
 }
 
-func (n *Node) sendInstallSnapshotAsync(peerID string, reqTerm, snapIndex uint64, req *raftkvv1.InstallSnapshotRequest) {
+func (n *Node) sendInstallSnapshotAsync(ctx context.Context, cancel context.CancelFunc, peerID string, reqTerm, snapIndex uint64, req *raftkvv1.InstallSnapshotRequest) {
 	n.rpcWg.Add(1)
 	go func() {
 		defer n.rpcWg.Done()
-		ctx, cancel := context.WithTimeout(n.ctx, max(n.cfg.RPCTimeout*5, time.Second))
 		defer cancel()
 		resp, err := n.cfg.Transport.SendInstallSnapshot(ctx, peerID, req)
 		select {
@@ -2256,6 +2342,70 @@ func (n *Node) sendInstallSnapshotAsync(peerID string, reqTerm, snapIndex uint64
 		case <-n.doneCh:
 		}
 	}()
+}
+
+func (n *Node) sendSnapshotHeartbeatAsync(peerID string, reqTerm uint64) {
+	lastIdx, lastTerm := n.lastLogIndexAndTerm()
+	req := &raftkvv1.AppendEntriesRequest{
+		Term:         reqTerm,
+		LeaderId:     n.cfg.ID,
+		PrevLogIndex: lastIdx,
+		PrevLogTerm:  lastTerm,
+		LeaderCommit: n.commitIndex,
+	}
+	n.rpcWg.Add(1)
+	go func() {
+		defer n.rpcWg.Done()
+		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
+		defer cancel()
+		resp, err := n.cfg.Transport.SendAppendEntries(ctx, peerID, req)
+		select {
+		case n.rpcRespCh <- snapshotHeartbeatRespMsg{
+			peerID:  peerID,
+			reqTerm: reqTerm,
+			resp:    resp,
+			err:     err,
+		}:
+		case <-n.stopCh:
+		case <-n.doneCh:
+		}
+	}()
+}
+
+func (n *Node) handleSnapshotHeartbeatResp(m snapshotHeartbeatRespMsg) {
+	if m.err != nil {
+		return
+	}
+	if m.resp.GetTerm() > n.currentTerm {
+		n.stepDown(m.resp.GetTerm())
+		return
+	}
+	if n.role != RoleLeader || m.reqTerm != n.currentTerm {
+		return
+	}
+	n.lastPeerAck[m.peerID] = n.cfg.Clock.Now()
+}
+
+func (n *Node) cancelSnapshot(peerID string) {
+	if tr, ok := n.snapInflight[peerID]; ok {
+		tr.cancel()
+		delete(n.snapInflight, peerID)
+	}
+}
+
+func (n *Node) cancelAllSnapshots() {
+	for peerID, tr := range n.snapInflight {
+		tr.cancel()
+		delete(n.snapInflight, peerID)
+	}
+}
+
+func (n *Node) logPayloadBytes() int {
+	var total int
+	for _, e := range n.entries {
+		total += len(e.Data)
+	}
+	return total
 }
 
 func cloneMembers(in []snapshot.Member) []snapshot.Member {

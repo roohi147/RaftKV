@@ -203,13 +203,16 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 	holder := &raftHandlerHolder{}
 	peerMaxMsgBytes := cfg.PeerGRPCMaxMessageBytes()
 	trans, err := transport.NewGRPC(transport.GRPCOptions{
-		ListenAddr:      cfg.RaftAddr,
-		Peers:           peerAddrs,
-		Handler:         holder,
-		ServerCreds:     opts.PeerServerCreds,
-		DialCreds:       opts.PeerDialCreds,
-		MaxRecvMsgBytes: peerMaxMsgBytes,
-		MaxSendMsgBytes: peerMaxMsgBytes,
+		ListenAddr:              cfg.RaftAddr,
+		Peers:                   peerAddrs,
+		Handler:                 holder,
+		ServerCreds:             opts.PeerServerCreds,
+		DialCreds:               opts.PeerDialCreds,
+		MaxRecvMsgBytes:         peerMaxMsgBytes,
+		MaxSendMsgBytes:         peerMaxMsgBytes,
+		SnapshotProgressTimeout: cfg.SnapshotProgressTimeout,
+		SnapshotInstallTimeout:  cfg.SnapshotInstallTimeout,
+		Logger:                  opts.Logger,
 	})
 	if err != nil {
 		cleanupOnErr()
@@ -237,6 +240,7 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		MaxAppendEntries:   cfg.MaxAppendEntries,
 		MaxAppendBytes:     cfg.MaxAppendBytes,
 		MaxInflightAppends: cfg.MaxInflightAppends,
+		SnapshotThreshold:  cfg.SnapshotThreshold,
 		Clock:              opts.Clock,
 		Transport:          trans,
 		Storage:            walStorage,
@@ -654,7 +658,11 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := rt.raftNode.Snapshot(ctx, msg.CommandIndex, body); err != nil {
-			rt.logger.Warn("server: periodic raft snapshot failed", "index", msg.CommandIndex, "err", err)
+			if errors.Is(err, raft.ErrSnapshotDeferred) {
+				rt.logger.Info("server: deferred periodic raft snapshot while InstallSnapshot is active", "index", msg.CommandIndex)
+			} else {
+				rt.logger.Warn("server: periodic raft snapshot failed", "index", msg.CommandIndex, "err", err)
+			}
 		}
 		cancel()
 	}
@@ -788,6 +796,8 @@ func (rt *NodeRuntime) mapRaftError(_ context.Context, err error) error {
 		return gSt.Err()
 	case errors.Is(err, raft.ErrMemberExists), errors.Is(err, raft.ErrMemberNotFound), errors.Is(err, raft.ErrRemoveLastVoter), errors.Is(err, raft.ErrInvalidTransferTarget):
 		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, raft.ErrSnapshotDeferred):
+		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, raft.ErrStorageFailure):
 		return status.Error(codes.DataLoss, err.Error())
 	case errors.Is(err, raft.ErrNodeStopped):
