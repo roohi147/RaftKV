@@ -1,15 +1,20 @@
 package raft
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
 	"github.com/roohi147/raftkv/internal/clock"
 	"github.com/roohi147/raftkv/internal/snapshot"
 	"github.com/roohi147/raftkv/internal/transport"
@@ -633,4 +638,178 @@ func TestFigure8Unreliable(t *testing.T) {
 		require.Equal(t, a.term, got.CommandTerm)
 		require.Equal(t, a.cmd, got.Command)
 	}
+}
+
+func TestBuildAppendBatchLimits(t *testing.T) {
+	t.Parallel()
+
+	net := transport.NewSimNet(1, clock.NewFake(time.Unix(100, 0)))
+	defer net.Close()
+
+	makeNode := func(maxCount, maxBytes int, entries []wal.Entry) *Node {
+		ms := NewMemStorage()
+		require.NoError(t, ms.AppendEntries(entries))
+		n, err := NewNode(Config{
+			ID:               "n1",
+			Peers:            []snapshot.Member{{ID: "n1", RaftAddr: "n1", Role: snapshot.MemberVoter}},
+			Clock:            clock.NewFake(time.Unix(100, 0)),
+			Transport:        net.Register("n1-"+fmt.Sprint(maxCount, maxBytes), nil),
+			Storage:          ms,
+			MaxAppendEntries: maxCount,
+			MaxAppendBytes:   maxBytes,
+		})
+		require.NoError(t, err)
+		return n
+	}
+
+	// 1. Count limit stops batch before byte limit.
+	smallEntries := make([]wal.Entry, 5)
+	for i := range smallEntries {
+		smallEntries[i] = wal.Entry{Index: uint64(i + 1), Term: 1, Kind: wal.EntryNormal, Data: bytes.Repeat([]byte("a"), 16)}
+	}
+	nCount := makeNode(3, 1024*1024, smallEntries)
+	batch, endIdx := nCount.buildAppendBatch(1, 5)
+	require.Len(t, batch, 3)
+	require.Equal(t, uint64(3), endIdx)
+
+	// 2. Byte limit stops batch before count limit.
+	medEntries := make([]wal.Entry, 6)
+	for i := range medEntries {
+		medEntries[i] = wal.Entry{Index: uint64(i + 1), Term: 1, Kind: wal.EntryNormal, Data: bytes.Repeat([]byte("b"), 100)}
+	}
+	nBytes := makeNode(100, 350, medEntries)
+	batch2, endIdx2 := nBytes.buildAppendBatch(1, 6)
+	require.GreaterOrEqual(t, len(batch2), 2)
+	require.Less(t, len(batch2), 6)
+	require.Equal(t, uint64(len(batch2)), endIdx2)
+
+	// 3. Single oversized entry is still included alone, never grouped with neighbors.
+	oversized := []wal.Entry{
+		{Index: 1, Term: 1, Kind: wal.EntryNormal, Data: bytes.Repeat([]byte("x"), 50)},
+		{Index: 2, Term: 1, Kind: wal.EntryNormal, Data: bytes.Repeat([]byte("y"), 500)},
+		{Index: 3, Term: 1, Kind: wal.EntryNormal, Data: bytes.Repeat([]byte("z"), 50)},
+	}
+	nOver := makeNode(100, 120, oversized)
+	b1, e1 := nOver.buildAppendBatch(1, 3)
+	require.Len(t, b1, 1)
+	require.Equal(t, uint64(1), e1)
+
+	b2, e2 := nOver.buildAppendBatch(2, 3)
+	require.Len(t, b2, 1)
+	require.Equal(t, uint64(2), e2)
+	require.Len(t, b2[0].GetData(), 500)
+}
+
+type deadlineRecordingTransport struct {
+	transport.Transport
+	mu        sync.Mutex
+	deadlines []time.Duration
+	entriesN  []int
+	failNext  bool
+}
+
+func (d *deadlineRecordingTransport) SendAppendEntries(ctx context.Context, peerID string, req *raftkvv1.AppendEntriesRequest) (*raftkvv1.AppendEntriesResponse, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		d.mu.Lock()
+		d.deadlines = append(d.deadlines, time.Until(dl))
+		d.entriesN = append(d.entriesN, len(req.GetEntries()))
+		fail := d.failNext
+		d.mu.Unlock()
+		if fail {
+			return nil, errors.New("mock rpc failure")
+		}
+	}
+	return d.Transport.SendAppendEntries(ctx, peerID, req)
+}
+
+func TestAppendTimeoutsAndFailureWarning(t *testing.T) {
+	t.Parallel()
+
+	fc := clock.NewFake(time.Unix(1000, 0))
+	net := transport.NewSimNet(42, fc)
+	defer net.Close()
+
+	baseTr := net.Register("n1", nil)
+	baseTr.AddPeer("n2", "n2")
+	recTr := &deadlineRecordingTransport{Transport: baseTr, failNext: true}
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	syncBuf := &syncWriter{mu: &logMu, buf: &logBuf}
+	logger := slog.New(slog.NewJSONHandler(syncBuf, nil))
+
+	n, err := NewNode(Config{
+		ID:                 "n1",
+		Peers:              []snapshot.Member{{ID: "n1", RaftAddr: "n1", Role: snapshot.MemberVoter}, {ID: "n2", RaftAddr: "n2", Role: snapshot.MemberVoter}},
+		HeartbeatInterval:  20 * time.Millisecond,
+		ElectionTimeoutMin: 200 * time.Millisecond,
+		ElectionTimeoutMax: 400 * time.Millisecond,
+		RPCTimeout:         80 * time.Millisecond,
+		AppendTimeout:      900 * time.Millisecond,
+		Clock:              fc,
+		Transport:          recTr,
+		Storage:            NewMemStorage(),
+		Logger:             logger,
+	})
+	require.NoError(t, err)
+
+	// Run sendAppendEntriesAsync directly for heartbeat vs entry batch timeouts.
+	n.sendAppendEntriesAsync("n2", 1, 0, 0, &raftkvv1.AppendEntriesRequest{Term: 1, LeaderId: "n1"})
+	n.sendAppendEntriesAsync("n2", 1, 0, 1, &raftkvv1.AppendEntriesRequest{
+		Term:     1,
+		LeaderId: "n1",
+		Entries:  []*raftkvv1.LogEntry{{Index: 1, Term: 1, Kind: raftkvv1.EntryKind_ENTRY_KIND_NORMAL, Data: []byte("k")}},
+	})
+	n.rpcWg.Wait()
+
+	recTr.mu.Lock()
+	require.Len(t, recTr.deadlines, 2)
+	for i, cnt := range recTr.entriesN {
+		if cnt == 0 {
+			require.LessOrEqual(t, recTr.deadlines[i], 150*time.Millisecond)
+		} else {
+			require.Greater(t, recTr.deadlines[i], 500*time.Millisecond)
+		}
+	}
+	recTr.mu.Unlock()
+
+	// Verify rate-limited warning logs on repeated peer append failures.
+	n.role = RoleLeader
+	n.currentTerm = 1
+	n.nextIndex["n2"] = 10
+	n.matchIndex["n2"] = 5
+
+	errMsg := aeRespMsg{peerID: "n2", reqTerm: 1, prevLogIndex: 5, err: errors.New("rpc timeout")}
+	n.handleAppendEntriesResp(errMsg) // failure 1: no warn yet
+	logMu.Lock()
+	require.Equal(t, 0, strings.Count(logBuf.String(), "peer AppendEntries failing repeatedly"))
+	logMu.Unlock()
+
+	n.handleAppendEntriesResp(errMsg) // failure 2: logs warning
+	logMu.Lock()
+	require.Equal(t, 1, strings.Count(logBuf.String(), "peer AppendEntries failing repeatedly"))
+	logMu.Unlock()
+
+	fc.Advance(500 * time.Millisecond)
+	n.handleAppendEntriesResp(errMsg) // rate-limited within 2s
+	logMu.Lock()
+	require.Equal(t, 1, strings.Count(logBuf.String(), "peer AppendEntries failing repeatedly"))
+	logMu.Unlock()
+
+	fc.Advance(2 * time.Second)
+	n.handleAppendEntriesResp(errMsg) // logs again after interval
+	logMu.Lock()
+	require.Equal(t, 2, strings.Count(logBuf.String(), "peer AppendEntries failing repeatedly"))
+	logMu.Unlock()
+}
+
+type syncWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
 }

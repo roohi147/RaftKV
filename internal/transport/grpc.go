@@ -22,11 +22,13 @@ const maxStreamSnapshotBytes = 512 * 1024 * 1024 // 512 MiB
 
 // GRPCOptions configures a gRPC-backed Raft Transport.
 type GRPCOptions struct {
-	ListenAddr  string
-	Peers       map[string]string
-	Handler     Handler
-	ServerCreds credentials.TransportCredentials
-	DialCreds   credentials.TransportCredentials
+	ListenAddr      string
+	Peers           map[string]string
+	Handler         Handler
+	ServerCreds     credentials.TransportCredentials
+	DialCreds       credentials.TransportCredentials
+	MaxRecvMsgBytes int
+	MaxSendMsgBytes int
 }
 
 // GRPCTransport implements Transport over gRPC with client-streaming InstallSnapshot.
@@ -76,6 +78,12 @@ func (g *GRPCTransport) Start() error {
 	var srvOpts []grpc.ServerOption
 	if g.opts.ServerCreds != nil {
 		srvOpts = append(srvOpts, grpc.Creds(g.opts.ServerCreds))
+	}
+	if g.opts.MaxRecvMsgBytes > 0 {
+		srvOpts = append(srvOpts, grpc.MaxRecvMsgSize(g.opts.MaxRecvMsgBytes))
+	}
+	if g.opts.MaxSendMsgBytes > 0 {
+		srvOpts = append(srvOpts, grpc.MaxSendMsgSize(g.opts.MaxSendMsgBytes))
 	}
 	srv := grpc.NewServer(srvOpts...)
 	raftkvv1.RegisterRaftServiceServer(srv, g)
@@ -201,7 +209,18 @@ func (g *GRPCTransport) getClient(peerID string) (raftkvv1.RaftServiceClient, er
 	if creds == nil {
 		creds = insecure.NewCredentials()
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+	dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	var callOpts []grpc.CallOption
+	if g.opts.MaxRecvMsgBytes > 0 {
+		callOpts = append(callOpts, grpc.MaxCallRecvMsgSize(g.opts.MaxRecvMsgBytes))
+	}
+	if g.opts.MaxSendMsgBytes > 0 {
+		callOpts = append(callOpts, grpc.MaxCallSendMsgSize(g.opts.MaxSendMsgBytes))
+	}
+	if len(callOpts) > 0 {
+		dialOpts = append(dialOpts, grpc.WithDefaultCallOptions(callOpts...))
+	}
+	conn, err := grpc.NewClient(addr, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("transport: dial peer %s (%s): %w", peerID, addr, err)
 	}

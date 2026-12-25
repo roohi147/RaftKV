@@ -134,7 +134,9 @@ type Config struct {
 	ElectionTimeoutMin time.Duration
 	ElectionTimeoutMax time.Duration
 	RPCTimeout         time.Duration
+	AppendTimeout      time.Duration
 	MaxAppendEntries   int
+	MaxAppendBytes     int
 	MaxInflightAppends int
 	Seed               int64
 	Clock              clock.Clock

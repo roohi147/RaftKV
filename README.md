@@ -131,8 +131,10 @@ Precedence order: **CLI flags > environment variables (`RAFTKV_*`) > YAML file (
 | `wal_segment_size` | `64MiB` | WAL rotation threshold (`67108864`) |
 | `fsync` | `always` | `always` (recommended) or `batch` (2 ms delayed-fsync window) |
 | `max_append_entries` | `512` | Max entries per `AppendEntries` RPC |
+| `max_append_bytes` | `1MiB` | Target byte ceiling (`1048576`) per `AppendEntries` batch (always sends `>= 1` entry) |
 | `max_inflight_appends` | `64` | Per-follower pipelining limit |
-| `raft_rpc_timeout` | `120ms` | Timeout for internal peer-to-peer Raft RPCs |
+| `raft_rpc_timeout` | `120ms` | Timeout for heartbeats and vote RPCs |
+| `raft_append_timeout` | `2s` | Timeout for `AppendEntries` RPCs carrying log entries |
 | `request_timeout` | `5s` | Default client request deadline |
 | `max_key_bytes` / `max_value_bytes` | `1024` / `1MiB` | Enforced with `InvalidArgument` |
 | `tls.enabled` | `true` | Disabled only via explicit `--insecure-dev` |

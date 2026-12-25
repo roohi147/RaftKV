@@ -25,9 +25,10 @@ import (
 )
 
 const (
-	defaultBaseBackoff = 50 * time.Millisecond
-	defaultMaxBackoff  = 2 * time.Second
-	defaultMaxAttempts = 10
+	defaultBaseBackoff     = 50 * time.Millisecond
+	defaultMaxBackoff      = 2 * time.Second
+	defaultMaxAttempts     = 10
+	defaultMaxMessageBytes = 16 * 1024 * 1024 // covers default and larger max_value_bytes Put/CAS/Get
 )
 
 // ErrNoSeeds indicates no cluster seed addresses were provided.
@@ -35,16 +36,17 @@ var ErrNoSeeds = errors.New("client: at least one seed address is required")
 
 // Options configures a RaftKV Client.
 type Options struct {
-	Addrs         []string
-	ClientID      string
-	DialCreds     credentials.TransportCredentials
-	PerRPCCreds   credentials.PerRPCCredentials
-	BaseBackoff   time.Duration
-	MaxBackoff    time.Duration
-	MaxAttempts   int
-	RPCTimeout    time.Duration
-	SeedRand      uint64
-	ExtraDialOpts []grpc.DialOption
+	Addrs           []string
+	ClientID        string
+	DialCreds       credentials.TransportCredentials
+	PerRPCCreds     credentials.PerRPCCredentials
+	BaseBackoff     time.Duration
+	MaxBackoff      time.Duration
+	MaxAttempts     int
+	RPCTimeout      time.Duration
+	MaxMessageBytes int
+	SeedRand        uint64
+	ExtraDialOpts   []grpc.DialOption
 }
 
 // CASResult holds the deterministic outcome of a CompareAndSwap operation.
@@ -70,8 +72,9 @@ type Client struct {
 	perRPCCreds credentials.PerRPCCredentials
 	extraOpts   []grpc.DialOption
 
-	rngMu sync.Mutex
-	rng   *rand.Rand
+	maxMessageBytes int
+	rngMu           sync.Mutex
+	rng             *rand.Rand
 
 	// Serializes mutating operations per client instance so (client_id, seq)
 	// never arrives out-of-order at the leader under concurrent callers.
@@ -125,6 +128,10 @@ func New(opts Options) (*Client, error) {
 	if rpcTimeout <= 0 {
 		rpcTimeout = 5 * time.Second
 	}
+	maxMsgBytes := opts.MaxMessageBytes
+	if maxMsgBytes <= 0 {
+		maxMsgBytes = defaultMaxMessageBytes
+	}
 	dialCreds := opts.DialCreds
 	if dialCreds == nil {
 		dialCreds = insecure.NewCredentials()
@@ -138,20 +145,21 @@ func New(opts Options) (*Client, error) {
 	}
 
 	return &Client{
-		seeds:       seeds,
-		clientID:    cid,
-		baseBackoff: baseBackoff,
-		maxBackoff:  maxBackoff,
-		maxAttempts: maxAttempts,
-		rpcTimeout:  rpcTimeout,
-		dialCreds:   dialCreds,
-		perRPCCreds: opts.PerRPCCreds,
-		extraOpts:   append([]grpc.DialOption(nil), opts.ExtraDialOpts...),
-		rng:         rng,
-		writeSem:    make(chan struct{}, 1),
-		leaderAddr:  seeds[0],
-		nodeAddrs:   make(map[string]string),
-		conns:       make(map[string]*grpc.ClientConn),
+		seeds:           seeds,
+		clientID:        cid,
+		baseBackoff:     baseBackoff,
+		maxBackoff:      maxBackoff,
+		maxAttempts:     maxAttempts,
+		rpcTimeout:      rpcTimeout,
+		maxMessageBytes: maxMsgBytes,
+		dialCreds:       dialCreds,
+		perRPCCreds:     opts.PerRPCCreds,
+		extraOpts:       append([]grpc.DialOption(nil), opts.ExtraDialOpts...),
+		rng:             rng,
+		writeSem:        make(chan struct{}, 1),
+		leaderAddr:      seeds[0],
+		nodeAddrs:       make(map[string]string),
+		conns:           make(map[string]*grpc.ClientConn),
 	}, nil
 }
 
@@ -605,8 +613,14 @@ func (c *Client) connForAddr(addr string) (*grpc.ClientConn, error) {
 	if conn, ok := c.conns[addr]; ok {
 		return conn, nil
 	}
-	opts := make([]grpc.DialOption, 0, 2+len(c.extraOpts))
-	opts = append(opts, grpc.WithTransportCredentials(c.dialCreds))
+	opts := make([]grpc.DialOption, 0, 3+len(c.extraOpts))
+	opts = append(opts,
+		grpc.WithTransportCredentials(c.dialCreds),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(c.maxMessageBytes),
+			grpc.MaxCallSendMsgSize(c.maxMessageBytes),
+		),
+	)
 	if c.perRPCCreds != nil {
 		opts = append(opts, grpc.WithPerRPCCredentials(c.perRPCCreds))
 	}

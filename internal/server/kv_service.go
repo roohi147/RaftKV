@@ -118,6 +118,9 @@ func (s *kvServiceServer) CompareAndSwap(ctx context.Context, req *raftkvv1.Comp
 	if err := s.validateKey(req.GetKey()); err != nil {
 		return nil, err
 	}
+	if err := s.validateValue(req.GetExpectedValue()); err != nil {
+		return nil, err
+	}
 	if err := s.validateValue(req.GetNewValue()); err != nil {
 		return nil, err
 	}

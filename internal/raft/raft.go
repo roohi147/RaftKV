@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
 	"github.com/roohi147/raftkv/internal/clock"
 	"github.com/roohi147/raftkv/internal/snapshot"
@@ -22,8 +24,11 @@ const (
 	defaultElectionTimeoutMin = 300 * time.Millisecond
 	defaultElectionTimeoutMax = 600 * time.Millisecond
 	defaultRPCTimeout         = 120 * time.Millisecond
+	defaultAppendTimeout      = 2 * time.Second
 	defaultMaxAppendEntries   = 512
+	defaultMaxAppendBytes     = 1024 * 1024
 	defaultMaxInflightAppends = 64
+	appendErrWarnInterval     = 2 * time.Second
 	inboundQueueSize          = 512
 )
 
@@ -68,6 +73,8 @@ type Node struct {
 	lastLeaderContact time.Time
 	becameLeaderAt    time.Time
 	lastPeerAck       map[string]time.Time
+	appendErrStreak   map[string]int
+	lastAppendWarn    map[string]time.Time
 	nextIndex         map[string]uint64
 	matchIndex        map[string]uint64
 	inflight          map[string]int
@@ -249,8 +256,14 @@ func NewNode(cfg Config) (*Node, error) {
 	if cfg.RPCTimeout <= 0 {
 		cfg.RPCTimeout = defaultRPCTimeout
 	}
+	if cfg.AppendTimeout <= 0 {
+		cfg.AppendTimeout = defaultAppendTimeout
+	}
 	if cfg.MaxAppendEntries <= 0 {
 		cfg.MaxAppendEntries = defaultMaxAppendEntries
+	}
+	if cfg.MaxAppendBytes <= 0 {
+		cfg.MaxAppendBytes = defaultMaxAppendBytes
 	}
 	if cfg.MaxInflightAppends <= 0 {
 		cfg.MaxInflightAppends = defaultMaxInflightAppends
@@ -321,6 +334,8 @@ func NewNode(cfg Config) (*Node, error) {
 		preVotesGranted: make(map[string]bool),
 		votesGranted:    make(map[string]bool),
 		lastPeerAck:     make(map[string]time.Time),
+		appendErrStreak: make(map[string]int),
+		lastAppendWarn:  make(map[string]time.Time),
 		nextIndex:       make(map[string]uint64),
 		matchIndex:      make(map[string]uint64),
 		inflight:        make(map[string]int),
@@ -1080,6 +1095,8 @@ func (n *Node) becomeLeader() {
 	clear(n.matchIndex)
 	clear(n.inflight)
 	clear(n.snapInflight)
+	clear(n.appendErrStreak)
+	clear(n.lastAppendWarn)
 	for _, m := range n.members {
 		if m.ID == n.cfg.ID {
 			continue
@@ -1379,6 +1396,24 @@ func (n *Node) handleAppendEntriesResp(m aeRespMsg) {
 			if cur := n.nextIndex[m.peerID]; cur > floor {
 				n.nextIndex[m.peerID] = floor
 			}
+			n.appendErrStreak[m.peerID]++
+			if n.appendErrStreak[m.peerID] >= 2 {
+				now := n.cfg.Clock.Now()
+				lastWarn, hasWarned := n.lastAppendWarn[m.peerID]
+				if !hasWarned || now.Sub(lastWarn) >= appendErrWarnInterval {
+					n.lastAppendWarn[m.peerID] = now
+					n.cfg.Logger.Warn("raft: peer AppendEntries failing repeatedly",
+						"node_id", n.cfg.ID,
+						"term", n.currentTerm,
+						"role", n.role.String(),
+						"peer", m.peerID,
+						"next_index", n.nextIndex[m.peerID],
+						"prev_log_index", m.prevLogIndex,
+						"failures", n.appendErrStreak[m.peerID],
+						"err", m.err,
+					)
+				}
+			}
 		}
 		return
 	}
@@ -1395,6 +1430,7 @@ func (n *Node) handleAppendEntriesResp(m aeRespMsg) {
 	if n.inflight[m.peerID] > 0 {
 		n.inflight[m.peerID]--
 	}
+	n.appendErrStreak[m.peerID] = 0
 	n.lastPeerAck[m.peerID] = n.cfg.Clock.Now()
 
 	if resp.GetSuccess() {
@@ -1489,11 +1525,9 @@ func (n *Node) replicateToPeer(peerID string, sendHeartbeat bool) {
 			return
 		}
 
-		endIdx := min(lastIdx, nextIdx+uint64(n.cfg.MaxAppendEntries)-1) //nolint:gosec // MaxAppendEntries > 0 validated in NewNode
-		batch := make([]*raftkvv1.LogEntry, 0, endIdx-nextIdx+1)
-		for idx := nextIdx; idx <= endIdx; idx++ {
-			pos := idx - n.snapshotIndex - 1
-			batch = append(batch, entryToProto(n.entries[pos]))
+		batch, endIdx := n.buildAppendBatch(nextIdx, lastIdx)
+		if len(batch) == 0 {
+			return
 		}
 
 		req := &raftkvv1.AppendEntriesRequest{
@@ -1514,6 +1548,38 @@ func (n *Node) replicateToPeer(peerID string, sendHeartbeat bool) {
 			return
 		}
 	}
+}
+
+// buildAppendBatch packs entries starting at nextIdx bounded by both MaxAppendEntries
+// and MaxAppendBytes, while always including at least one entry even if oversized.
+func (n *Node) buildAppendBatch(nextIdx, lastIdx uint64) ([]*raftkvv1.LogEntry, uint64) {
+	if nextIdx > lastIdx || nextIdx <= n.snapshotIndex {
+		return nil, nextIdx - 1
+	}
+	var (
+		batch      []*raftkvv1.LogEntry
+		batchBytes int
+	)
+	for idx := nextIdx; idx <= lastIdx; idx++ {
+		if len(batch) >= n.cfg.MaxAppendEntries {
+			break
+		}
+		pos := idx - n.snapshotIndex - 1
+		if pos >= uint64(len(n.entries)) {
+			break
+		}
+		pb := entryToProto(n.entries[pos])
+		entryBytes := proto.Size(pb)
+		if len(batch) > 0 && batchBytes+entryBytes > n.cfg.MaxAppendBytes {
+			break
+		}
+		batch = append(batch, pb)
+		batchBytes += entryBytes
+	}
+	if len(batch) == 0 {
+		return nil, nextIdx - 1
+	}
+	return batch, nextIdx + uint64(len(batch)) - 1
 }
 
 func (n *Node) advanceCommitIndex() {
@@ -1932,10 +1998,14 @@ func (n *Node) sendRequestVoteAsync(peerID string, reqTerm uint64, req *raftkvv1
 }
 
 func (n *Node) sendAppendEntriesAsync(peerID string, reqTerm, prevIdx, lastSentIdx uint64, req *raftkvv1.AppendEntriesRequest) {
+	timeout := n.cfg.RPCTimeout
+	if len(req.GetEntries()) > 0 {
+		timeout = n.cfg.AppendTimeout
+	}
 	n.rpcWg.Add(1)
 	go func() {
 		defer n.rpcWg.Done()
-		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
+		ctx, cancel := context.WithTimeout(n.ctx, timeout)
 		defer cancel()
 		start := time.Now()
 		resp, err := n.cfg.Transport.SendAppendEntries(ctx, peerID, req)

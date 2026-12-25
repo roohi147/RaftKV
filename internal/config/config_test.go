@@ -187,3 +187,62 @@ func TestConfigClientPeersAndRaftRPCTimeout(t *testing.T) {
 		{ID: "n2", Addr: "127.0.0.1:8002"},
 	}, cfg.ParsedClientPeers)
 }
+
+func TestConfigAppendLimitsAndTimeouts(t *testing.T) {
+	t.Parallel()
+
+	// Defaults + derived gRPC limits.
+	cfgDef, err := Load([]string{"--node-id", "n1", "--insecure-dev"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, DefaultMaxAppendBytes, cfgDef.MaxAppendBytes)
+	require.Equal(t, DefaultRaftAppendTimeout, cfgDef.RaftAppendTimeout)
+	require.GreaterOrEqual(t, cfgDef.ClientGRPCMaxMessageBytes(), 2*DefaultMaxValueBytes+DefaultMaxKeyBytes)
+	require.GreaterOrEqual(t, cfgDef.PeerGRPCMaxMessageBytes(), cfgDef.MaxAppendBytes)
+	require.GreaterOrEqual(t, cfgDef.PeerGRPCMaxMessageBytes(), cfgDef.ClientGRPCMaxMessageBytes())
+
+	// YAML -> env -> flag precedence for max_append_bytes and raft_append_timeout.
+	yamlPath := filepath.Join(t.TempDir(), "node.yaml")
+	require.NoError(t, os.WriteFile(yamlPath, []byte(`
+node_id: n1
+max_append_bytes: 524288
+raft_append_timeout: 3s
+`), 0o600))
+
+	cfgEnv, err := Load(
+		[]string{"--config", yamlPath, "--insecure-dev"},
+		func(k string) string {
+			if k == "RAFTKV_MAX_APPEND_BYTES" {
+				return "2097152"
+			}
+			if k == "RAFTKV_RAFT_APPEND_TIMEOUT" {
+				return "4s"
+			}
+			return ""
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2097152, cfgEnv.MaxAppendBytes)
+	require.Equal(t, 4*time.Second, cfgEnv.RaftAppendTimeout)
+
+	cfgFlag, err := Load(
+		[]string{"--config", yamlPath, "--insecure-dev", "--max-append-bytes", "65536", "--raft-append-timeout", "1500ms"},
+		func(string) string { return "" },
+	)
+	require.NoError(t, err)
+	require.Equal(t, 65536, cfgFlag.MaxAppendBytes)
+	require.Equal(t, 1500*time.Millisecond, cfgFlag.RaftAppendTimeout)
+
+	// Invalid values rejected.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--node-id", "n1", "--insecure-dev", "--max-append-bytes", "0"}, "max_append_bytes must be > 0"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--raft-append-timeout", "0s"}, "raft_append_timeout must be > 0"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--max-value-bytes", "1073741824"}, "exceed maximum gRPC frame size"},
+	} {
+		_, err := Load(tc.args, nil)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), tc.want)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -38,16 +39,24 @@ const (
 	DefaultFsyncPolicy = "always"
 	// DefaultMaxAppendEntries is the maximum entries batched into one AppendEntries RPC.
 	DefaultMaxAppendEntries = 512
+	// DefaultMaxAppendBytes is the target byte ceiling (1 MiB) for one AppendEntries batch.
+	DefaultMaxAppendBytes = 1024 * 1024
 	// DefaultMaxInflightAppends is the per-follower pipelined AppendEntries limit.
 	DefaultMaxInflightAppends = 64
 	// DefaultRequestTimeout is the default client request deadline.
 	DefaultRequestTimeout = 5 * time.Second
-	// DefaultRaftRPCTimeout is the default peer-to-peer Raft RPC deadline.
+	// DefaultRaftRPCTimeout is the default timeout for heartbeats and vote RPCs.
 	DefaultRaftRPCTimeout = 120 * time.Millisecond
+	// DefaultRaftAppendTimeout is the default timeout for AppendEntries RPCs carrying entries.
+	DefaultRaftAppendTimeout = 2 * time.Second
 	// DefaultMaxKeyBytes is the maximum allowed key size.
 	DefaultMaxKeyBytes = 1024
 	// DefaultMaxValueBytes is 1 MiB.
 	DefaultMaxValueBytes = 1024 * 1024
+
+	singleEntryOverheadBytes = 64 * 1024
+	batchEntryOverheadBytes  = 128
+	minGRPCMaxMessageBytes   = 4 * 1024 * 1024
 	// DefaultLogLevel is the default structured log level.
 	DefaultLogLevel = "info"
 	// DefaultLogFormat is the default structured log format.
@@ -92,8 +101,10 @@ type Config struct {
 	WALSegmentSize     int64         `yaml:"wal_segment_size"`
 	Fsync              string        `yaml:"fsync"`
 	MaxAppendEntries   int           `yaml:"max_append_entries"`
+	MaxAppendBytes     int           `yaml:"max_append_bytes"`
 	MaxInflightAppends int           `yaml:"max_inflight_appends"`
 	RaftRPCTimeout     time.Duration `yaml:"raft_rpc_timeout"`
+	RaftAppendTimeout  time.Duration `yaml:"raft_append_timeout"`
 	RequestTimeout     time.Duration `yaml:"request_timeout"`
 	MaxKeyBytes        int           `yaml:"max_key_bytes"`
 	MaxValueBytes      int           `yaml:"max_value_bytes"`
@@ -122,8 +133,10 @@ func Default() Config {
 		WALSegmentSize:     DefaultWALSegmentSize,
 		Fsync:              DefaultFsyncPolicy,
 		MaxAppendEntries:   DefaultMaxAppendEntries,
+		MaxAppendBytes:     DefaultMaxAppendBytes,
 		MaxInflightAppends: DefaultMaxInflightAppends,
 		RaftRPCTimeout:     DefaultRaftRPCTimeout,
+		RaftAppendTimeout:  DefaultRaftAppendTimeout,
 		RequestTimeout:     DefaultRequestTimeout,
 		MaxKeyBytes:        DefaultMaxKeyBytes,
 		MaxValueBytes:      DefaultMaxValueBytes,
@@ -221,11 +234,17 @@ func (c *Config) Validate() error {
 	if c.MaxAppendEntries <= 0 {
 		return errors.New("config: max_append_entries must be > 0")
 	}
+	if c.MaxAppendBytes <= 0 {
+		return errors.New("config: max_append_bytes must be > 0")
+	}
 	if c.MaxInflightAppends <= 0 {
 		return errors.New("config: max_inflight_appends must be > 0")
 	}
 	if c.RaftRPCTimeout <= 0 {
 		return errors.New("config: raft_rpc_timeout must be > 0")
+	}
+	if c.RaftAppendTimeout <= 0 {
+		return errors.New("config: raft_append_timeout must be > 0")
 	}
 	if c.RequestTimeout <= 0 {
 		return errors.New("config: request_timeout must be > 0")
@@ -235,6 +254,13 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxValueBytes <= 0 {
 		return errors.New("config: max_value_bytes must be > 0")
+	}
+	// Derive gRPC bounds and verify that the largest legal CAS (ExpectedValue + NewValue + Key)
+	// and bounded AppendEntries batch fit without overflowing 32-bit gRPC frame sizes.
+	singleBound := int64(2)*int64(c.MaxValueBytes) + int64(c.MaxKeyBytes) + singleEntryOverheadBytes
+	batchBound := int64(c.MaxAppendBytes) + int64(c.MaxAppendEntries)*batchEntryOverheadBytes + singleEntryOverheadBytes
+	if singleBound > math.MaxInt32 || batchBound > math.MaxInt32 {
+		return errors.New("config: max_value_bytes/max_append_bytes exceed maximum gRPC frame size")
 	}
 
 	if !c.TLS.Enabled && !c.InsecureDev {
@@ -274,6 +300,20 @@ func (c *Config) Validate() error {
 	}
 	c.ParsedClientPeers = clientPeers
 	return nil
+}
+
+// ClientGRPCMaxMessageBytes returns the send/receive gRPC limit needed to accept
+// the largest legal client Put or CompareAndSwap request (ExpectedValue + NewValue + Key + overhead).
+func (c *Config) ClientGRPCMaxMessageBytes() int {
+	singleWrite := 2*c.MaxValueBytes + c.MaxKeyBytes + singleEntryOverheadBytes
+	return max(minGRPCMaxMessageBytes, singleWrite)
+}
+
+// PeerGRPCMaxMessageBytes returns the Raft peer gRPC send/receive limit needed to
+// transmit both max_append_bytes batches and a single oversized CAS entry.
+func (c *Config) PeerGRPCMaxMessageBytes() int {
+	batchBound := c.MaxAppendBytes + c.MaxAppendEntries*batchEntryOverheadBytes + singleEntryOverheadBytes
+	return max(c.ClientGRPCMaxMessageBytes(), batchBound)
 }
 
 func validateAddr(field, addr string) error {
@@ -380,6 +420,7 @@ func applyEnvDurations(cfg *Config, getenv func(string) string) error {
 		{"RAFTKV_ELECTION_TIMEOUT_MIN", &cfg.ElectionTimeoutMin},
 		{"RAFTKV_ELECTION_TIMEOUT_MAX", &cfg.ElectionTimeoutMax},
 		{"RAFTKV_RAFT_RPC_TIMEOUT", &cfg.RaftRPCTimeout},
+		{"RAFTKV_RAFT_APPEND_TIMEOUT", &cfg.RaftAppendTimeout},
 		{"RAFTKV_REQUEST_TIMEOUT", &cfg.RequestTimeout},
 	}
 	for _, dv := range durVars {
@@ -429,6 +470,7 @@ func applyEnvNumbersAndBools(cfg *Config, getenv func(string) string) error {
 	}{
 		{"RAFTKV_SNAPSHOT_RETAIN", &cfg.SnapshotRetain},
 		{"RAFTKV_MAX_APPEND_ENTRIES", &cfg.MaxAppendEntries},
+		{"RAFTKV_MAX_APPEND_BYTES", &cfg.MaxAppendBytes},
 		{"RAFTKV_MAX_INFLIGHT_APPENDS", &cfg.MaxInflightAppends},
 		{"RAFTKV_MAX_KEY_BYTES", &cfg.MaxKeyBytes},
 		{"RAFTKV_MAX_VALUE_BYTES", &cfg.MaxValueBytes},
@@ -476,8 +518,10 @@ func applyFlags(cfg *Config, args []string) error {
 	fs.Int64Var(&cfg.WALSegmentSize, "wal-segment-size", cfg.WALSegmentSize, "WAL segment size in bytes")
 	fs.StringVar(&cfg.Fsync, "fsync", cfg.Fsync, "WAL fsync policy (always|batch)")
 	fs.IntVar(&cfg.MaxAppendEntries, "max-append-entries", cfg.MaxAppendEntries, "max entries per AppendEntries")
+	fs.IntVar(&cfg.MaxAppendBytes, "max-append-bytes", cfg.MaxAppendBytes, "max payload bytes per AppendEntries")
 	fs.IntVar(&cfg.MaxInflightAppends, "max-inflight-appends", cfg.MaxInflightAppends, "max inflight AppendEntries")
-	fs.DurationVar(&cfg.RaftRPCTimeout, "raft-rpc-timeout", cfg.RaftRPCTimeout, "Raft peer RPC timeout")
+	fs.DurationVar(&cfg.RaftRPCTimeout, "raft-rpc-timeout", cfg.RaftRPCTimeout, "Raft heartbeat and vote RPC timeout")
+	fs.DurationVar(&cfg.RaftAppendTimeout, "raft-append-timeout", cfg.RaftAppendTimeout, "Raft AppendEntries RPC timeout when carrying entries")
 	fs.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "client request timeout")
 	fs.IntVar(&cfg.MaxKeyBytes, "max-key-bytes", cfg.MaxKeyBytes, "max key bytes")
 	fs.IntVar(&cfg.MaxValueBytes, "max-value-bytes", cfg.MaxValueBytes, "max value bytes")

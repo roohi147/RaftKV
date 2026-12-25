@@ -201,12 +201,15 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 
 	// Forward peer RPCs via a deferred handler holder until Raft Node is built.
 	holder := &raftHandlerHolder{}
+	peerMaxMsgBytes := cfg.PeerGRPCMaxMessageBytes()
 	trans, err := transport.NewGRPC(transport.GRPCOptions{
-		ListenAddr:  cfg.RaftAddr,
-		Peers:       peerAddrs,
-		Handler:     holder,
-		ServerCreds: opts.PeerServerCreds,
-		DialCreds:   opts.PeerDialCreds,
+		ListenAddr:      cfg.RaftAddr,
+		Peers:           peerAddrs,
+		Handler:         holder,
+		ServerCreds:     opts.PeerServerCreds,
+		DialCreds:       opts.PeerDialCreds,
+		MaxRecvMsgBytes: peerMaxMsgBytes,
+		MaxSendMsgBytes: peerMaxMsgBytes,
 	})
 	if err != nil {
 		cleanupOnErr()
@@ -218,6 +221,10 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 	if raftRPCTimeout <= 0 {
 		raftRPCTimeout = config.DefaultRaftRPCTimeout
 	}
+	raftAppendTimeout := cfg.RaftAppendTimeout
+	if raftAppendTimeout <= 0 {
+		raftAppendTimeout = config.DefaultRaftAppendTimeout
+	}
 
 	raftNode, err := raft.NewNode(raft.Config{
 		ID:                 cfg.NodeID,
@@ -226,7 +233,9 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		ElectionTimeoutMin: cfg.ElectionTimeoutMin,
 		ElectionTimeoutMax: cfg.ElectionTimeoutMax,
 		RPCTimeout:         raftRPCTimeout,
+		AppendTimeout:      raftAppendTimeout,
 		MaxAppendEntries:   cfg.MaxAppendEntries,
+		MaxAppendBytes:     cfg.MaxAppendBytes,
 		MaxInflightAppends: cfg.MaxInflightAppends,
 		Clock:              opts.Clock,
 		Transport:          trans,
@@ -270,7 +279,11 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		}
 	}
 
-	var extraOpts []grpc.ServerOption
+	clientMaxMsgBytes := cfg.ClientGRPCMaxMessageBytes()
+	extraOpts := []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(clientMaxMsgBytes),
+		grpc.MaxSendMsgSize(clientMaxMsgBytes),
+	}
 	if opts.ClientServerCreds != nil {
 		extraOpts = append(extraOpts, grpc.Creds(opts.ClientServerCreds))
 	}
