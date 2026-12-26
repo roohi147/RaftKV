@@ -2,8 +2,10 @@ package snapshot
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -194,4 +196,50 @@ func FuzzDecodeHeader(f *testing.F) {
 			return
 		}
 	})
+}
+
+func TestSnapshotStoreConcurrentSaveAndPrune(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 2, nil)
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for g := range uint64(4) {
+		wg.Add(1)
+		go func(worker uint64) {
+			defer wg.Done()
+			for i := range uint64(4) {
+				// Mix overlapping identical indices (i < 2) and distinct indices (i >= 2)
+				// so Store.Save serialization is exercised on both .tmp collisions and pruning.
+				idx := i + 1
+				if i >= 2 {
+					idx = worker*10 + i + 1
+				}
+				_, sErr := store.Save(Snapshot{
+					Header: Header{
+						Index:      idx,
+						Term:       1,
+						Membership: []Member{{ID: "n1", Role: MemberVoter}},
+					},
+					Body: []byte(fmt.Sprintf("concurrent-snap-%d-%d", worker, i)),
+				})
+				if sErr != nil {
+					errs <- sErr
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		require.NoError(t, e)
+	}
+	list, err := store.List()
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	for _, p := range list {
+		_, lErr := LoadFile(p)
+		require.NoError(t, lErr)
+	}
 }

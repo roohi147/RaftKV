@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -215,4 +216,90 @@ func TestNonBootstrapNodeStartsPassiveUntilJoined(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	require.NoError(t, rt.Stop(ctx))
+}
+
+func TestMeasureApplyWorkerDelayDuringSnapshot(t *testing.T) {
+	rAddr := freeRuntimeAddr(t)
+	cAddr := freeRuntimeAddr(t)
+	aAddr := freeRuntimeAddr(t)
+	dataDir := t.TempDir()
+
+	cfg, err := config.Load([]string{
+		"--node-id", "n1",
+		"--raft-addr", rAddr,
+		"--client-addr", cAddr,
+		"--admin-addr", aAddr,
+		"--peers", "n1=" + rAddr,
+		"--data-dir", dataDir,
+		"--bootstrap",
+		"--heartbeat-interval", "25ms",
+		"--election-timeout-min", "140ms",
+		"--election-timeout-max", "280ms",
+		"--snapshot-threshold", "20",
+		"--fsync", "always",
+		"--insecure-dev",
+		"--log-level", "warn",
+	}, nil)
+	require.NoError(t, err)
+
+	rt, err := NewNodeRuntime(RuntimeOptions{Config: cfg})
+	require.NoError(t, err)
+	require.NoError(t, rt.Start())
+	defer func() {
+		sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer sCancel()
+		require.NoError(t, rt.Stop(sCtx))
+	}()
+
+	require.Eventually(t, func() bool {
+		st, sErr := rt.RaftNode().Status(context.Background())
+		return sErr == nil && st.Role == raft.RoleLeader
+	}, 3*time.Second, 15*time.Millisecond)
+
+	conn, err := grpc.NewClient(cAddr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(16*1024*1024), grpc.MaxCallRecvMsgSize(16*1024*1024)))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close()) }()
+	kvClient := raftkvv1.NewKVServiceClient(conn)
+
+	bigVal := bytes.Repeat([]byte("A"), 512*1024)
+	var preDur time.Duration
+	// NoOp is index 1, so Put 1..18 reach appliedIdx 19 cleanly below threshold 20.
+	for i := range 18 {
+		start := time.Now()
+		_, pErr := kvClient.Put(context.Background(), &raftkvv1.PutRequest{
+			Key:   fmt.Sprintf("k-%02d", i),
+			Value: bigVal,
+		})
+		require.NoError(t, pErr)
+		preDur += time.Since(start)
+	}
+	avgPre := preDur / 18
+
+	// Trigger entry 20 (sinceSnap == 20): handleApplyMsg resolves waiter for k-trigger first,
+	// then immediately blocks applyWorker while encoding ~9.5 MiB state + waiting for SaveSnapshot.
+	tStart := time.Now()
+	_, err = kvClient.Put(context.Background(), &raftkvv1.PutRequest{
+		Key:   "k-trigger",
+		Value: bigVal,
+	})
+	require.NoError(t, err)
+	triggerPutDur := time.Since(tStart)
+
+	// Immediately issue the next Put so it queues behind applyWorker's Snapshot encode+save!
+	postStart := time.Now()
+	_, err = kvClient.Put(context.Background(), &raftkvv1.PutRequest{
+		Key:   "k-after",
+		Value: []byte("small"),
+	})
+	require.NoError(t, err)
+	postPutDuringSnapDur := time.Since(postStart)
+
+	snapStart := time.Now()
+	body, snapErr := rt.Store().Snapshot()
+	require.NoError(t, snapErr)
+	encodeDur := time.Since(snapStart)
+
+	t.Logf("applyWorker measurement (~%d MiB state): avg_pre_put=%s trigger_put=%s next_put_stalled_behind_snapshot=%s store_encode=%s",
+		len(body)/(1024*1024), avgPre, triggerPutDur, postPutDuringSnapDur, encodeDur)
 }

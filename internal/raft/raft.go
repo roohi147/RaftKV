@@ -87,6 +87,13 @@ type Node struct {
 	matchIndex        map[string]uint64
 	inflight          map[string]int
 	snapInflight      map[string]activeSnapTransfer
+	localSnapSaving   bool
+	localSnapReply    chan error
+	recvSnapSaving    bool
+	recvSnapTerm      uint64
+	recvSnapIdx       uint64
+	recvSnapWaiters   []recvSnapWaiter
+	pendingRecvSnap   *isInbound
 	proposeWaiters    map[uint64]proposeWaiter
 	noOpIndex         uint64
 	readRound         uint64
@@ -119,6 +126,28 @@ type Node struct {
 	applyWg     sync.WaitGroup
 }
 
+type isHandleReply struct {
+	resp *raftkvv1.InstallSnapshotResponse
+	err  error
+}
+
+type recvSnapWaiter struct {
+	reply chan isHandleReply
+}
+
+type localSnapSaveDoneMsg struct {
+	snap  snapshot.Snapshot
+	start time.Time
+	err   error
+}
+
+type recvSnapSaveDoneMsg struct {
+	reqTerm uint64
+	snap    snapshot.Snapshot
+	reply   chan isHandleReply
+	err     error
+}
+
 type rvInbound struct {
 	req   *raftkvv1.RequestVoteRequest
 	reply chan *raftkvv1.RequestVoteResponse
@@ -136,7 +165,7 @@ type aeInbound struct {
 
 type isInbound struct {
 	req   *raftkvv1.InstallSnapshotRequest
-	reply chan *raftkvv1.InstallSnapshotResponse
+	reply chan isHandleReply
 }
 
 type tnInbound struct {
@@ -325,11 +354,26 @@ func NewNode(cfg Config) (*Node, error) {
 
 	var entries []wal.Entry
 	maxEntryTerm := snapTerm
-	for _, e := range recState.Entries {
-		if e.Index > snapIdx {
-			entries = append(entries, e)
-			if e.Term > maxEntryTerm {
-				maxEntryTerm = e.Term
+	keepSuffix := true
+	if hasSnap && snapIdx > 0 {
+		for _, e := range recState.Entries {
+			if e.Index == snapIdx && e.Term != snapTerm {
+				keepSuffix = false
+				break
+			}
+			if e.Index > snapIdx && e.Term < snapTerm {
+				keepSuffix = false
+				break
+			}
+		}
+	}
+	if keepSuffix {
+		for _, e := range recState.Entries {
+			if e.Index > snapIdx {
+				entries = append(entries, e)
+				if e.Term > maxEntryTerm {
+					maxEntryTerm = e.Term
+				}
 			}
 		}
 	}
@@ -718,13 +762,13 @@ func (n *Node) HandleAppendEntries(ctx context.Context, req *raftkvv1.AppendEntr
 
 // HandleInstallSnapshot implements transport.Handler (§7 / Fig. 13).
 func (n *Node) HandleInstallSnapshot(ctx context.Context, req *raftkvv1.InstallSnapshotRequest) (*raftkvv1.InstallSnapshotResponse, error) {
-	reply := make(chan *raftkvv1.InstallSnapshotResponse, 1)
+	reply := make(chan isHandleReply, 1)
 	if err := n.enqueueInbound(ctx, isInbound{req: req, reply: reply}); err != nil {
 		return nil, err
 	}
 	select {
-	case resp := <-reply:
-		return resp, nil
+	case res := <-reply:
+		return res.resp, res.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-n.doneCh:
@@ -911,11 +955,9 @@ func (n *Node) handleInbound(msg any) {
 			m.reply <- resp
 		}
 	case isInbound:
-		if resp := n.handleInstallSnapshot(m.req); resp != nil {
-			m.reply <- resp
-		}
+		n.handleInstallSnapshot(m)
 	case snapInbound:
-		m.reply <- n.handleLocalSnapshot(m.index, m.body)
+		n.handleLocalSnapshot(m)
 	case readInbound:
 		n.handleReadIndex(m)
 	case configChangeInbound:
@@ -974,6 +1016,10 @@ func (n *Node) handleRPCResp(msg any) {
 		n.handleReadProbeResp(m)
 	case snapshotHeartbeatRespMsg:
 		n.handleSnapshotHeartbeatResp(m)
+	case localSnapSaveDoneMsg:
+		n.handleLocalSnapSaveDone(m)
+	case recvSnapSaveDoneMsg:
+		n.handleRecvSnapSaveDone(m)
 	case tnRespMsg:
 		if m.err != nil && n.leadTransferee == m.peerID {
 			n.failTransferWaiter(m.err)
@@ -2059,26 +2105,33 @@ func (n *Node) sendAppendEntriesAsync(peerID string, reqTerm, prevIdx, lastSentI
 	}()
 }
 
-func (n *Node) handleLocalSnapshot(index uint64, body []byte) error {
+func (n *Node) handleLocalSnapshot(m snapInbound) {
 	start := time.Now()
+	if n.localSnapSaving {
+		m.reply <- ErrSnapshotInProgress
+		return
+	}
 	maxSnap := n.maxSnapBytes
 	if maxSnap <= 0 {
 		maxSnap = snapshot.MaxBodySize
 	}
-	if len(body) > maxSnap {
+	if len(m.body) > maxSnap {
 		n.cfg.Logger.Error("raft: local snapshot exceeds 512 MiB limit",
 			"node_id", n.cfg.ID,
-			"index", index,
-			"size_bytes", len(body),
+			"index", m.index,
+			"size_bytes", len(m.body),
 			"max_bytes", maxSnap,
 		)
-		return fmt.Errorf("raft: snapshot size %d exceeds max %d", len(body), maxSnap)
+		m.reply <- fmt.Errorf("raft: snapshot size %d exceeds max %d", len(m.body), maxSnap)
+		return
 	}
-	if index <= n.snapshotIndex {
-		return nil
+	if m.index <= n.snapshotIndex {
+		m.reply <- nil
+		return
 	}
-	if index > n.commitIndex {
-		return fmt.Errorf("raft: cannot snapshot uncommitted index %d > commitIndex %d", index, n.commitIndex)
+	if m.index > n.commitIndex {
+		m.reply <- fmt.Errorf("raft: cannot snapshot uncommitted index %d > commitIndex %d", m.index, n.commitIndex)
+		return
 	}
 	// Avoid an endless chain of snapshots while transferring a snapshot to a lagging follower,
 	// bounded by 2x snapshot_threshold entries (or 4x MaxAppendEntries) and 256 MiB log payload
@@ -2086,25 +2139,59 @@ func (n *Node) handleLocalSnapshot(index uint64, body []byte) error {
 	if len(n.snapInflight) > 0 {
 		maxDeferredEntries := max(n.cfg.SnapshotThreshold*2, uint64(n.cfg.MaxAppendEntries)*4) //nolint:gosec // MaxAppendEntries > 0 validated in NewNode
 		if uint64(len(n.entries)) <= maxDeferredEntries && n.logPayloadBytes() <= maxDeferredSnapshotBytes {
-			return ErrSnapshotDeferred
+			m.reply <- ErrSnapshotDeferred
+			return
 		}
 	}
-	term, ok := n.termAt(index)
+	term, ok := n.termAt(m.index)
 	if !ok {
-		return fmt.Errorf("raft: term not found for snapshot index %d", index)
+		m.reply <- fmt.Errorf("raft: term not found for snapshot index %d", m.index)
+		return
 	}
 
-	snapMembers := n.membersUpToIndex(index)
+	snapMembers := n.membersUpToIndex(m.index)
 	snap := snapshot.Snapshot{
 		Header: snapshot.Header{
-			Index:      index,
+			Index:      m.index,
 			Term:       term,
 			Membership: snapMembers,
 		},
-		Body: append([]byte(nil), body...),
+		Body: append([]byte(nil), m.body...),
 	}
-	if err := n.cfg.Storage.SaveSnapshot(snap); err != nil {
-		return fmt.Errorf("raft: save snapshot: %w", err)
+
+	n.localSnapSaving = true
+	n.localSnapReply = m.reply
+	n.rpcWg.Add(1)
+	go func() {
+		defer n.rpcWg.Done()
+		saveErr := n.cfg.Storage.SaveSnapshot(snap)
+		select {
+		case n.rpcRespCh <- localSnapSaveDoneMsg{
+			snap:  snap,
+			start: start,
+			err:   saveErr,
+		}:
+		case <-n.stopCh:
+		case <-n.doneCh:
+		}
+	}()
+}
+
+func (n *Node) handleLocalSnapSaveDone(msg localSnapSaveDoneMsg) {
+	reply := n.localSnapReply
+	n.localSnapSaving = false
+	n.localSnapReply = nil
+	if reply == nil {
+		return
+	}
+	if msg.err != nil {
+		reply <- fmt.Errorf("raft: save snapshot: %w", msg.err)
+		return
+	}
+	index := msg.snap.Header.Index
+	if index <= n.snapshotIndex {
+		reply <- nil
+		return
 	}
 
 	pos := index - n.snapshotIndex
@@ -2116,18 +2203,20 @@ func (n *Node) handleLocalSnapshot(index uint64, body []byte) error {
 		n.entries = nil
 	}
 	n.snapshotIndex = index
-	n.snapshotTerm = term
-	n.latestSnap = &snap
-	n.baseMembers = snapMembers
+	n.snapshotTerm = msg.snap.Header.Term
+	cp := msg.snap
+	n.latestSnap = &cp
+	n.baseMembers = cloneMembers(msg.snap.Header.Membership)
 	n.rebuildMembership()
 
 	if err := n.cfg.Storage.CompactWAL(index); err != nil {
-		return fmt.Errorf("raft: compact wal: %w", err)
+		reply <- fmt.Errorf("raft: compact wal: %w", err)
+		return
 	}
 	if n.cfg.OnSnapshot != nil {
-		n.cfg.OnSnapshot(time.Since(start))
+		n.cfg.OnSnapshot(time.Since(msg.start))
 	}
-	return nil
+	reply <- nil
 }
 
 func (n *Node) setLeader(id string) {
@@ -2140,17 +2229,19 @@ func (n *Node) setLeader(id string) {
 	}
 }
 
-func (n *Node) handleInstallSnapshot(req *raftkvv1.InstallSnapshotRequest) *raftkvv1.InstallSnapshotResponse {
+func (n *Node) handleInstallSnapshot(m isInbound) {
+	req := m.req
 	// Fig. 2 All Servers rule.
 	if req.GetTerm() > n.currentTerm {
 		n.stepDown(req.GetTerm())
 		if n.failedStop {
-			return nil
+			return
 		}
 	}
 	// Fig. 13 rule 1: reply immediately if term < currentTerm.
 	if req.GetTerm() < n.currentTerm {
-		return &raftkvv1.InstallSnapshotResponse{Term: n.currentTerm}
+		m.reply <- isHandleReply{resp: &raftkvv1.InstallSnapshotResponse{Term: n.currentTerm}}
+		return
 	}
 
 	if n.role != RoleFollower {
@@ -2169,7 +2260,31 @@ func (n *Node) handleInstallSnapshot(req *raftkvv1.InstallSnapshotRequest) *raft
 	snapIdx := req.GetLastIncludedIndex()
 	snapTerm := req.GetLastIncludedTerm()
 	if snapIdx <= n.snapshotIndex || snapIdx <= n.commitIndex {
-		return &raftkvv1.InstallSnapshotResponse{Term: n.currentTerm}
+		m.reply <- isHandleReply{resp: &raftkvv1.InstallSnapshotResponse{Term: n.currentTerm}}
+		return
+	}
+
+	if n.recvSnapSaving {
+		// Coalesce same-term duplicate retries onto the in-flight save so we neither
+		// spawn overlapping disk writes nor ack before the snapshot is durable.
+		if req.GetTerm() == n.recvSnapTerm && snapIdx <= n.recvSnapIdx {
+			n.recvSnapWaiters = append(n.recvSnapWaiters, recvSnapWaiter{reply: m.reply})
+			return
+		}
+		if n.pendingRecvSnap != nil {
+			pReq := n.pendingRecvSnap.req
+			if req.GetTerm() > pReq.GetTerm() || (req.GetTerm() == pReq.GetTerm() && snapIdx > pReq.GetLastIncludedIndex()) {
+				n.pendingRecvSnap.reply <- isHandleReply{err: ErrSnapshotDeferred}
+				cp := m
+				n.pendingRecvSnap = &cp
+			} else {
+				m.reply <- isHandleReply{err: ErrSnapshotDeferred}
+			}
+			return
+		}
+		cp := m
+		n.pendingRecvSnap = &cp
+		return
 	}
 
 	members := membersFromProto(req.GetMembership())
@@ -2185,62 +2300,126 @@ func (n *Node) handleInstallSnapshot(req *raftkvv1.InstallSnapshotRequest) *raft
 		Body: append([]byte(nil), req.GetData()...),
 	}
 
-	if err := n.cfg.Storage.SaveSnapshot(snap); err != nil {
-		n.failStop(err)
-		return nil
-	}
-
-	// Fig. 13 rule 6: if existing log entry has same index and term as snapshot's
-	// last included entry, retain log entries following it; otherwise discard log.
-	kept := ([]wal.Entry)(nil)
-	if t, ok := n.termAt(snapIdx); ok && t == snapTerm {
-		pos := snapIdx - n.snapshotIndex
-		if pos < uint64(len(n.entries)) {
-			kept = make([]wal.Entry, len(n.entries[pos:]))
-			copy(kept, n.entries[pos:])
-		}
-	} else if err := n.cfg.Storage.TruncateAfter(0); err != nil {
-		n.failStop(err)
-		return nil
-	}
-	n.entries = kept
-	n.snapshotIndex = snapIdx
-	n.snapshotTerm = snapTerm
-	n.latestSnap = &snap
-	n.baseMembers = members
-	n.rebuildMembership()
-	if err := n.cfg.Storage.CompactWAL(snapIdx); err != nil {
-		n.cfg.Logger.Warn("raft: compact WAL after InstallSnapshot failed",
-			"node_id", n.cfg.ID,
-			"err", err,
-		)
-	}
-
-	if snapIdx > n.commitIndex {
-		n.commitIndex = snapIdx
-	}
-	if snapIdx > n.lastQueuedApply {
-		n.lastQueuedApply = snapIdx
-	}
-
-	if n.cfg.ApplyCh == nil {
-		if snapIdx > n.lastApplied {
-			n.lastApplied = snapIdx
-		}
-	} else {
-		n.applyMu.Lock()
-		n.applyQueue = append(n.applyQueue, ApplyMsg{
-			SnapshotValid: true,
-			Snapshot:      snap,
-		})
-		n.applyMu.Unlock()
+	n.recvSnapSaving = true
+	n.recvSnapTerm = req.GetTerm()
+	n.recvSnapIdx = snapIdx
+	reqTerm := req.GetTerm()
+	n.rpcWg.Add(1)
+	go func() {
+		defer n.rpcWg.Done()
+		saveErr := n.cfg.Storage.SaveSnapshot(snap)
 		select {
-		case n.applyNotify <- struct{}{}:
-		default:
+		case n.rpcRespCh <- recvSnapSaveDoneMsg{
+			reqTerm: reqTerm,
+			snap:    snap,
+			reply:   m.reply,
+			err:     saveErr,
+		}:
+		case <-n.stopCh:
+		case <-n.doneCh:
+		}
+	}()
+}
+
+func (n *Node) handleRecvSnapSaveDone(msg recvSnapSaveDoneMsg) {
+	waiters := n.recvSnapWaiters
+	n.recvSnapWaiters = nil
+	n.recvSnapSaving = false
+	n.recvSnapTerm = 0
+	n.recvSnapIdx = 0
+
+	if msg.err != nil {
+		n.pendingRecvSnap = nil
+		n.failStop(msg.err)
+		return
+	}
+
+	snap := msg.snap
+	snapIdx := snap.Header.Index
+	snapTerm := snap.Header.Term
+
+	replyAll := func(resp *raftkvv1.InstallSnapshotResponse) {
+		msg.reply <- isHandleReply{resp: resp}
+		for _, w := range waiters {
+			w.reply <- isHandleReply{resp: &raftkvv1.InstallSnapshotResponse{Term: resp.GetTerm()}}
 		}
 	}
 
-	return &raftkvv1.InstallSnapshotResponse{Term: n.currentTerm}
+	// Re-check term, role, commitIndex, and snapshotIndex after async SaveSnapshot
+	// completes, as heartbeats, votes, or AppendEntries may have advanced state.
+	switch {
+	case n.currentTerm != msg.reqTerm || n.role == RoleCandidate || n.role == RoleLeader:
+		replyAll(&raftkvv1.InstallSnapshotResponse{Term: n.currentTerm})
+	case snapIdx <= n.snapshotIndex || snapIdx <= n.commitIndex:
+		replyAll(&raftkvv1.InstallSnapshotResponse{Term: n.currentTerm})
+	default:
+		if n.role != RoleFollower {
+			n.role = RoleFollower
+			clear(n.preVotesGranted)
+			clear(n.votesGranted)
+			clear(n.inflight)
+			n.cancelAllSnapshots()
+			n.heartbeatTimer.Stop()
+		}
+		// Fig. 13 rule 6: if existing log entry has same index and term as snapshot's
+		// last included entry, retain log entries following it; otherwise discard log.
+		kept := ([]wal.Entry)(nil)
+		if t, ok := n.termAt(snapIdx); ok && t == snapTerm {
+			pos := snapIdx - n.snapshotIndex
+			if pos < uint64(len(n.entries)) {
+				kept = make([]wal.Entry, len(n.entries[pos:]))
+				copy(kept, n.entries[pos:])
+			}
+		} else if err := n.cfg.Storage.TruncateAfter(0); err != nil {
+			n.pendingRecvSnap = nil
+			n.failStop(err)
+			return
+		}
+		n.entries = kept
+		n.snapshotIndex = snapIdx
+		n.snapshotTerm = snapTerm
+		cp := snap
+		n.latestSnap = &cp
+		n.baseMembers = cloneMembers(snap.Header.Membership)
+		n.rebuildMembership()
+		if err := n.cfg.Storage.CompactWAL(snapIdx); err != nil {
+			n.cfg.Logger.Warn("raft: compact WAL after InstallSnapshot failed",
+				"node_id", n.cfg.ID,
+				"err", err,
+			)
+		}
+
+		if snapIdx > n.commitIndex {
+			n.commitIndex = snapIdx
+		}
+		if snapIdx > n.lastQueuedApply {
+			n.lastQueuedApply = snapIdx
+		}
+
+		if n.cfg.ApplyCh == nil {
+			if snapIdx > n.lastApplied {
+				n.lastApplied = snapIdx
+			}
+		} else {
+			n.applyMu.Lock()
+			n.applyQueue = append(n.applyQueue, ApplyMsg{
+				SnapshotValid: true,
+				Snapshot:      snap,
+			})
+			n.applyMu.Unlock()
+			select {
+			case n.applyNotify <- struct{}{}:
+			default:
+			}
+		}
+		replyAll(&raftkvv1.InstallSnapshotResponse{Term: n.currentTerm})
+	}
+
+	if n.pendingRecvSnap != nil && !n.failedStop {
+		next := *n.pendingRecvSnap
+		n.pendingRecvSnap = nil
+		n.handleInstallSnapshot(next)
+	}
 }
 
 func (n *Node) maybeSendSnapshot(peerID string) {

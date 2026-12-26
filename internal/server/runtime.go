@@ -658,8 +658,8 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := rt.raftNode.Snapshot(ctx, msg.CommandIndex, body); err != nil {
-			if errors.Is(err, raft.ErrSnapshotDeferred) {
-				rt.logger.Info("server: deferred periodic raft snapshot while InstallSnapshot is active", "index", msg.CommandIndex)
+			if errors.Is(err, raft.ErrSnapshotDeferred) || errors.Is(err, raft.ErrSnapshotInProgress) {
+				rt.logger.Info("server: skipped periodic raft snapshot", "index", msg.CommandIndex, "reason", err)
 			} else {
 				rt.logger.Warn("server: periodic raft snapshot failed", "index", msg.CommandIndex, "err", err)
 			}
@@ -796,7 +796,7 @@ func (rt *NodeRuntime) mapRaftError(_ context.Context, err error) error {
 		return gSt.Err()
 	case errors.Is(err, raft.ErrMemberExists), errors.Is(err, raft.ErrMemberNotFound), errors.Is(err, raft.ErrRemoveLastVoter), errors.Is(err, raft.ErrInvalidTransferTarget):
 		return status.Error(codes.InvalidArgument, err.Error())
-	case errors.Is(err, raft.ErrSnapshotDeferred):
+	case errors.Is(err, raft.ErrSnapshotDeferred), errors.Is(err, raft.ErrSnapshotInProgress):
 		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, raft.ErrStorageFailure):
 		return status.Error(codes.DataLoss, err.Error())

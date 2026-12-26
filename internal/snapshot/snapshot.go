@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"sync"
 )
 
 const (
@@ -82,6 +83,7 @@ type Snapshot struct {
 
 // Store manages atomic creation, verification, retention, and loading of snapshots.
 type Store struct {
+	mu     sync.Mutex
 	dir    string
 	retain int
 	logger *slog.Logger
@@ -150,8 +152,11 @@ func EncodeSnapshot(snap Snapshot) ([]byte, error) {
 }
 
 // Save atomically persists snap to disk (write *.tmp -> fsync file -> rename -> fsync dir)
-// and prunes snapshots beyond the configured retention count.
+// and prunes snapshots beyond the configured retention count. Concurrent calls are serialized.
 func (s *Store) Save(snap Snapshot) (finalPath string, retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	data, err := EncodeSnapshot(snap)
 	if err != nil {
 		return "", err

@@ -80,6 +80,9 @@ var (
 
 	// ErrSnapshotDeferred indicates compaction was delayed because an InstallSnapshot transfer is active.
 	ErrSnapshotDeferred = errors.New("raft: snapshot deferred while InstallSnapshot transfer is active")
+
+	// ErrSnapshotInProgress indicates a local snapshot save is already running in the background.
+	ErrSnapshotInProgress = errors.New("raft: local snapshot save already in progress")
 )
 
 // ConfigChangeOp identifies a single-server membership operation (Dissertation §4.1).

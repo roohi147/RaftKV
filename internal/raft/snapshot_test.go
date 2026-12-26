@@ -3,10 +3,12 @@ package raft
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -380,12 +382,17 @@ func TestInstallSnapshotChunkedOverGRPC(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, g.Stop()) })
 		trans[id] = g
 	}
-	for _, id := range ids {
-		for _, peer := range ids {
+	// Register n1 <-> n2 and n3 -> peers first; wire n1/n2 -> n3 only after both
+	// voters compact so pre-compaction AppendEntries cannot catch n3 up.
+	for _, id := range []string{"n1", "n2"} {
+		for _, peer := range []string{"n1", "n2"} {
 			if peer != id {
 				trans[id].AddPeer(peer, trans[peer].Addr())
 			}
 		}
+	}
+	for _, peer := range []string{"n1", "n2"} {
+		trans["n3"].AddPeer(peer, trans[peer].Addr())
 	}
 
 	// Start only n1 and n2 first so n3 lags completely behind compaction.
@@ -398,6 +405,7 @@ func TestInstallSnapshotChunkedOverGRPC(t *testing.T) {
 			ElectionTimeoutMin: 200 * time.Millisecond,
 			ElectionTimeoutMax: 400 * time.Millisecond,
 			RPCTimeout:         100 * time.Millisecond,
+			AppendTimeout:      100 * time.Millisecond,
 			Clock:              clock.NewReal(),
 			Transport:          trans[id],
 			Storage:            stores[id],
@@ -437,12 +445,23 @@ func TestInstallSnapshotChunkedOverGRPC(t *testing.T) {
 	for i := range bigBody {
 		bigBody[i] = byte(i % 253)
 	}
-	require.NoError(t, leaderNode.Snapshot(context.Background(), snapIdx, bigBody))
+	// Compact both live voters so n3 always needs InstallSnapshot even if leadership moves.
+	for _, id := range []string{"n1", "n2"} {
+		require.Eventually(t, func() bool {
+			st, stErr := nodes[id].Status(context.Background())
+			return stErr == nil && st.CommitIndex >= snapIdx
+		}, 4*time.Second, 20*time.Millisecond)
+		require.NoError(t, nodes[id].Snapshot(context.Background(), snapIdx, bigBody))
+	}
 
-	// Now bring n3 online; leader must automatically replicate the >1 MiB snapshot via chunked gRPC.
+	// Now bring n3 online; wait past AppendTimeout before wiring peers so no pre-compaction
+	// AppendEntries goroutine can slip through after AddPeer.
+	time.Sleep(110 * time.Millisecond)
 	fwds["n3"].set(nodes["n3"])
 	nodes["n3"].Start()
 	defer nodes["n3"].Stop()
+	trans["n1"].AddPeer("n3", trans["n3"].Addr())
+	trans["n2"].AddPeer("n3", trans["n3"].Addr())
 
 	require.Eventually(t, func() bool {
 		st3, err := nodes["n3"].Status(context.Background())
@@ -914,19 +933,24 @@ func TestLeaderStaysLeaderDuringSlowSnapshot(t *testing.T) {
 	}
 	require.NoError(t, nodes[leaderID].Snapshot(context.Background(), snapIdx, []byte("state")))
 	// Wait past AppendTimeout so any pre-snapshot AppendEntries to followerID fail/expire before healing.
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(45 * time.Millisecond)
 
-	// Kill n3 so ONLY followerID remains to keep quorum, then heal followerID -> triggers slow InstallSnapshot.
+	// Heal followerID so slow InstallSnapshot starts, then once snapshot-concurrent
+	// heartbeats begin flowing to followerID, isolate n3 so ONLY followerID remains
+	// across multiple election timeouts (> 450ms).
+	hbBefore := slowN1.hbReceived.Load() + slowN2.hbReceived.Load()
 	net.Heal()
-	net.Isolate(victim)
 
-	// Wait for InstallSnapshot to start and hold it across multiple election timeouts (> 450ms).
 	snapStarted := false
 	select {
 	case <-startedCh:
 		snapStarted = true
 	case <-time.After(3 * time.Second):
 	}
+	require.Eventually(t, func() bool {
+		return slowN1.hbReceived.Load()+slowN2.hbReceived.Load() > hbBefore
+	}, 2*time.Second, 5*time.Millisecond)
+	net.Isolate(victim)
 	time.Sleep(450 * time.Millisecond)
 
 	// Leader must remain leader (heartbeats kept quorum active during slow snapshot transfer).
@@ -1724,4 +1748,1032 @@ func TestOversizedSnapshotLogsClearError(t *testing.T) {
 	logMu.Lock()
 	require.True(t, strings.Contains(logBuf.String(), "512 MiB limit"))
 	logMu.Unlock()
+}
+
+type blockingSnapshotStorage struct {
+	Storage
+	delay        time.Duration
+	saveCalls    atomic.Int32
+	compactCalls atomic.Int32
+	startedCh    chan struct{}
+	startOnce    *sync.Once
+	failErr      error
+}
+
+func (b *blockingSnapshotStorage) SaveSnapshot(snap snapshot.Snapshot) error {
+	b.saveCalls.Add(1)
+	if b.startOnce != nil {
+		b.startOnce.Do(func() {
+			if b.startedCh != nil {
+				close(b.startedCh)
+			}
+		})
+	}
+	if b.delay > 0 {
+		time.Sleep(b.delay)
+	}
+	if b.failErr != nil {
+		return b.failErr
+	}
+	return b.Storage.SaveSnapshot(snap)
+}
+
+func (b *blockingSnapshotStorage) CompactWAL(upToIndex uint64) error {
+	b.compactCalls.Add(1)
+	return b.Storage.CompactWAL(upToIndex)
+}
+
+func TestLocalSnapshotDoesNotBlockLeaderLoop(t *testing.T) {
+	t.Parallel()
+	seed := testSeed(t)
+
+	ids := []string{"n1", "n2", "n3"}
+	members := []snapshot.Member{
+		{ID: "n1", RaftAddr: "n1", Role: snapshot.MemberVoter},
+		{ID: "n2", RaftAddr: "n2", Role: snapshot.MemberVoter},
+		{ID: "n3", RaftAddr: "n3", Role: snapshot.MemberVoter},
+	}
+	net := transport.NewSimNet(seed, nil)
+	defer net.Close()
+
+	stores := make(map[string]*blockingSnapshotStorage, 3)
+	fwds := make(map[string]*lateHandler, 3)
+	nodes := make(map[string]*Node, 3)
+	startedCh := make(chan struct{})
+	var startOnce sync.Once
+	for i, id := range ids {
+		stores[id] = &blockingSnapshotStorage{
+			Storage:   NewMemStorage(),
+			delay:     2 * time.Second,
+			startedCh: startedCh,
+			startOnce: &startOnce,
+		}
+		fwds[id] = &lateHandler{}
+		tr := net.Register(id, fwds[id])
+		for _, p := range ids {
+			if p != id {
+				tr.AddPeer(p, p)
+			}
+		}
+		n, err := NewNode(Config{
+			ID:                 id,
+			Peers:              members,
+			HeartbeatInterval:  50 * time.Millisecond,
+			ElectionTimeoutMin: 300 * time.Millisecond,
+			ElectionTimeoutMax: 600 * time.Millisecond,
+			RPCTimeout:         120 * time.Millisecond,
+			Seed:               seed + int64(i+1)*31,
+			Clock:              clock.NewReal(),
+			Transport:          tr,
+			Storage:            stores[id],
+		})
+		require.NoError(t, err)
+		fwds[id].set(n)
+		nodes[id] = n
+	}
+	for _, id := range ids {
+		nodes[id].Start()
+	}
+	defer func() {
+		for _, id := range ids {
+			nodes[id].Stop()
+		}
+	}()
+
+	var leaderID string
+	var initialTerm uint64
+	require.Eventually(t, func() bool {
+		for _, id := range ids {
+			st, err := nodes[id].Status(context.Background())
+			if err == nil && st.Role == RoleLeader {
+				leaderID = id
+				initialTerm = st.Term
+				return true
+			}
+		}
+		return false
+	}, 4*time.Second, 15*time.Millisecond)
+
+	var snapIdx uint64
+	for i := range 5 {
+		idx, _, err := nodes[leaderID].Propose(context.Background(), wal.EntryNormal, []byte(fmt.Sprintf("pre-%d", i)))
+		require.NoError(t, err)
+		snapIdx = idx
+	}
+
+	snapErrCh := make(chan error, 1)
+	go func() {
+		snapErrCh <- nodes[leaderID].Snapshot(context.Background(), snapIdx, []byte("big-snap"))
+	}()
+
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader SaveSnapshot did not start")
+	}
+
+	// While SaveSnapshot blocks for 2s, event loop must stay responsive and keep committing writes
+	// in the same term without stepping down.
+	statusCtx, cancelStatus := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelStatus()
+	stMid, err := nodes[leaderID].Status(statusCtx)
+	require.NoError(t, err, "leader event loop blocked during SaveSnapshot")
+	require.Equal(t, RoleLeader, stMid.Role)
+	require.Equal(t, initialTerm, stMid.Term)
+
+	for i := range 4 {
+		pCtx, pCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		_, pTerm, pErr := nodes[leaderID].Propose(pCtx, wal.EntryNormal, []byte(fmt.Sprintf("during-%d", i)))
+		pCancel()
+		require.NoError(t, pErr, "leader could not commit writes while snapshot saved in background")
+		require.Equal(t, initialTerm, pTerm)
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	require.NoError(t, <-snapErrCh)
+	stEnd, err := nodes[leaderID].Status(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, RoleLeader, stEnd.Role)
+	require.Equal(t, initialTerm, stEnd.Term)
+	require.GreaterOrEqual(t, stEnd.SnapshotIndex, snapIdx)
+}
+
+func TestInstallSnapshotDoesNotBlockFollowerLoop(t *testing.T) {
+	t.Parallel()
+	seed := testSeed(t)
+
+	ids := []string{"n1", "n2", "n3"}
+	members := []snapshot.Member{
+		{ID: "n1", RaftAddr: "n1", Role: snapshot.MemberVoter},
+		{ID: "n2", RaftAddr: "n2", Role: snapshot.MemberVoter},
+		{ID: "n3", RaftAddr: "n3", Role: snapshot.MemberVoter},
+	}
+	net := transport.NewSimNet(seed, nil)
+	defer net.Close()
+
+	memStores := map[string]*MemStorage{"n1": NewMemStorage(), "n2": NewMemStorage(), "n3": NewMemStorage()}
+	startedCh := make(chan struct{})
+	var startOnce sync.Once
+	slowN3 := &blockingSnapshotStorage{
+		Storage:   memStores["n3"],
+		delay:     2 * time.Second,
+		startedCh: startedCh,
+		startOnce: &startOnce,
+	}
+	storages := map[string]Storage{"n1": memStores["n1"], "n2": memStores["n2"], "n3": slowN3}
+	fwds := map[string]*lateHandler{"n1": {}, "n2": {}, "n3": {}}
+	nodes := make(map[string]*Node, 3)
+
+	for i, id := range ids {
+		tr := net.Register(id, fwds[id])
+		for _, p := range ids {
+			if p != id {
+				tr.AddPeer(p, p)
+			}
+		}
+		n, err := NewNode(Config{
+			ID:                 id,
+			Peers:              members,
+			HeartbeatInterval:  50 * time.Millisecond,
+			ElectionTimeoutMin: 300 * time.Millisecond,
+			ElectionTimeoutMax: 600 * time.Millisecond,
+			RPCTimeout:         120 * time.Millisecond,
+			AppendTimeout:      120 * time.Millisecond,
+			Seed:               seed + int64(i+1)*37,
+			Clock:              clock.NewReal(),
+			Transport:          tr,
+			Storage:            storages[id],
+		})
+		require.NoError(t, err)
+		fwds[id].set(n)
+		nodes[id] = n
+	}
+	for _, id := range ids {
+		nodes[id].Start()
+	}
+	defer func() {
+		for _, id := range ids {
+			nodes[id].Stop()
+		}
+	}()
+
+	var leaderID string
+	var initialTerm uint64
+	require.Eventually(t, func() bool {
+		for _, id := range ids {
+			st, err := nodes[id].Status(context.Background())
+			if err == nil && st.Role == RoleLeader {
+				leaderID = id
+				initialTerm = st.Term
+				return true
+			}
+		}
+		return false
+	}, 4*time.Second, 15*time.Millisecond)
+
+	lagging := "n3"
+	if leaderID == "n3" {
+		_, err := nodes["n3"].TransferLeadership(context.Background(), "n1")
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			st, sErr := nodes["n1"].Status(context.Background())
+			if sErr == nil && st.Role == RoleLeader {
+				leaderID = "n1"
+				initialTerm = st.Term
+				return true
+			}
+			return false
+		}, 3*time.Second, 15*time.Millisecond)
+	}
+
+	net.Isolate(lagging)
+	var snapIdx uint64
+	for i := range 5 {
+		idx, _, err := nodes[leaderID].Propose(context.Background(), wal.EntryNormal, []byte(fmt.Sprintf("lag-%d", i)))
+		require.NoError(t, err)
+		snapIdx = idx
+	}
+	require.NoError(t, nodes[leaderID].Snapshot(context.Background(), snapIdx, []byte("snap-payload")))
+	time.Sleep(80 * time.Millisecond)
+	net.Heal()
+
+	select {
+	case <-startedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("follower SaveSnapshot did not start")
+	}
+
+	// While follower SaveSnapshot blocks for 2s:
+	// 1) Follower event loop stays responsive to Status() and heartbeats (no term inflation).
+	// 2) Leader keeps its term and commits writes.
+	// 3) Follower does NOT report SnapshotIndex >= snapIdx before SaveSnapshot finishes.
+	stCtx, cancelSt := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	stLagMid, err := nodes[lagging].Status(stCtx)
+	cancelSt()
+	require.NoError(t, err, "follower event loop blocked during InstallSnapshot SaveSnapshot")
+	require.Equal(t, initialTerm, stLagMid.Term)
+	require.Equal(t, uint64(0), stLagMid.SnapshotIndex)
+
+	for i := range 3 {
+		pCtx, pCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		_, pTerm, pErr := nodes[leaderID].Propose(pCtx, wal.EntryNormal, []byte(fmt.Sprintf("follow-up-%d", i)))
+		pCancel()
+		require.NoError(t, pErr)
+		require.Equal(t, initialTerm, pTerm)
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	require.Eventually(t, func() bool {
+		st, sErr := nodes[lagging].Status(context.Background())
+		return sErr == nil && st.SnapshotIndex >= snapIdx
+	}, 4*time.Second, 30*time.Millisecond)
+
+	stLeaderEnd, err := nodes[leaderID].Status(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, RoleLeader, stLeaderEnd.Role)
+	require.Equal(t, initialTerm, stLeaderEnd.Term)
+	_, _, hasSnap, loadErr := memStores[lagging].Load()
+	require.NoError(t, loadErr)
+	require.True(t, hasSnap)
+}
+
+func TestLocalSnapshotSaveErrorKeepsLog(t *testing.T) {
+	t.Parallel()
+
+	net := transport.NewSimNet(testSeed(t), clock.NewReal())
+	defer net.Close()
+	fwd := &lateHandler{}
+	tr := net.Register("n1", fwd)
+
+	mem := NewMemStorage()
+	store := &blockingSnapshotStorage{
+		Storage: mem,
+		failErr: errors.New("disk full"),
+	}
+	n, err := NewNode(Config{
+		ID:        "n1",
+		Peers:     []snapshot.Member{{ID: "n1", Role: snapshot.MemberVoter}},
+		Clock:     clock.NewReal(),
+		Transport: tr,
+		Storage:   store,
+	})
+	require.NoError(t, err)
+	fwd.set(n)
+	n.Start()
+	defer n.Stop()
+
+	require.Eventually(t, func() bool {
+		st, sErr := n.Status(context.Background())
+		return sErr == nil && st.Role == RoleLeader
+	}, 2*time.Second, 10*time.Millisecond)
+
+	var snapIdx uint64
+	for i := range 3 {
+		idx, _, pErr := n.Propose(context.Background(), wal.EntryNormal, []byte(fmt.Sprintf("k-%d", i)))
+		require.NoError(t, pErr)
+		snapIdx = idx
+	}
+
+	err = n.Snapshot(context.Background(), snapIdx, []byte("snap-fail"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "disk full")
+	require.Equal(t, int32(0), store.compactCalls.Load(), "failed SaveSnapshot must not compact WAL")
+
+	st, err := n.Status(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), st.SnapshotIndex)
+	require.Equal(t, snapIdx, st.LastLogIndex)
+
+	rec, _, hasSnap, loadErr := mem.Load()
+	require.NoError(t, loadErr)
+	require.False(t, hasSnap)
+	require.GreaterOrEqual(t, len(rec.Entries), 4)
+}
+
+func TestLocalSnapshotSingleConcurrentSaveAndNewerInstall(t *testing.T) {
+	t.Parallel()
+
+	net := transport.NewSimNet(testSeed(t), clock.NewReal())
+	defer net.Close()
+	fwd := &lateHandler{}
+	tr := net.Register("n1", fwd)
+
+	mem := NewMemStorage()
+	localStarted := make(chan struct{})
+	var localOnce sync.Once
+	releaseLocal := make(chan struct{})
+	store := &gatedLocalAndInstantInstallStorage{
+		Storage:      mem,
+		localIndex:   4,
+		localStarted: localStarted,
+		localOnce:    &localOnce,
+		releaseLocal: releaseLocal,
+	}
+
+	n, err := NewNode(Config{
+		ID:        "n1",
+		Peers:     []snapshot.Member{{ID: "n1", Role: snapshot.MemberVoter}, {ID: "n2", Role: snapshot.MemberVoter}},
+		Clock:     clock.NewReal(),
+		Transport: tr,
+		Storage:   store,
+	})
+	require.NoError(t, err)
+	fwd.set(n)
+	n.Start()
+	defer func() {
+		select {
+		case <-releaseLocal:
+		default:
+			close(releaseLocal)
+		}
+		n.Stop()
+	}()
+
+	// Seed committed entries 1..4 on n1 as follower via AppendEntries from n2.
+	var entries []*raftkvv1.LogEntry
+	for i := uint64(1); i <= 4; i++ {
+		entries = append(entries, &raftkvv1.LogEntry{Index: i, Term: 1, Kind: raftkvv1.EntryKind_ENTRY_KIND_NORMAL, Data: []byte("v")})
+	}
+	aeResp, err := n.HandleAppendEntries(context.Background(), &raftkvv1.AppendEntriesRequest{
+		Term:         1,
+		LeaderId:     "n2",
+		Entries:      entries,
+		LeaderCommit: 4,
+	})
+	require.NoError(t, err)
+	require.True(t, aeResp.GetSuccess())
+
+	// Start local Snapshot(4) which blocks inside SaveSnapshot on releaseLocal.
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- n.Snapshot(context.Background(), 4, []byte("local-4"))
+	}()
+
+	select {
+	case <-localStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("local SaveSnapshot did not start")
+	}
+
+	// Second concurrent local Snapshot must fail fast with ErrSnapshotInProgress.
+	err2 := n.Snapshot(context.Background(), 4, []byte("local-dup"))
+	require.ErrorIs(t, err2, ErrSnapshotInProgress)
+
+	// Meanwhile, leader installs a newer snapshot at index 8.
+	isResp, err := n.HandleInstallSnapshot(context.Background(), &raftkvv1.InstallSnapshotRequest{
+		Term:              1,
+		LeaderId:          "n2",
+		LastIncludedIndex: 8,
+		LastIncludedTerm:  1,
+		Membership: []*raftkvv1.Member{
+			{Id: "n1", Role: raftkvv1.MemberRole_MEMBER_ROLE_VOTER},
+			{Id: "n2", Role: raftkvv1.MemberRole_MEMBER_ROLE_VOTER},
+		},
+		Data: []byte("remote-8"),
+		Done: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), isResp.GetTerm())
+
+	// Release stale local save (4): must be ignored without rolling back 8 or calling CompactWAL(4).
+	close(releaseLocal)
+	require.NoError(t, <-errCh)
+
+	st, err := n.Status(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(8), st.SnapshotIndex)
+	require.Equal(t, []uint64{8}, store.compactedIndices())
+}
+
+type gatedLocalAndInstantInstallStorage struct {
+	Storage
+	localIndex   uint64
+	localStarted chan struct{}
+	localOnce    *sync.Once
+	releaseLocal chan struct{}
+	mu           sync.Mutex
+	compacts     []uint64
+}
+
+func (g *gatedLocalAndInstantInstallStorage) SaveSnapshot(snap snapshot.Snapshot) error {
+	if snap.Header.Index == g.localIndex {
+		g.localOnce.Do(func() { close(g.localStarted) })
+		<-g.releaseLocal
+	}
+	return g.Storage.SaveSnapshot(snap)
+}
+
+func (g *gatedLocalAndInstantInstallStorage) CompactWAL(upToIndex uint64) error {
+	g.mu.Lock()
+	g.compacts = append(g.compacts, upToIndex)
+	g.mu.Unlock()
+	return g.Storage.CompactWAL(upToIndex)
+}
+
+func (g *gatedLocalAndInstantInstallStorage) compactedIndices() []uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]uint64, len(g.compacts))
+	copy(out, g.compacts)
+	return out
+}
+
+type releaseSnapshotStorage struct {
+	Storage
+	mu        sync.Mutex
+	calls     int
+	startedCh chan struct{}
+	releaseCh chan struct{}
+}
+
+func (r *releaseSnapshotStorage) SaveSnapshot(snap snapshot.Snapshot) error {
+	r.mu.Lock()
+	r.calls++
+	st := r.startedCh
+	r.startedCh = nil
+	rel := r.releaseCh
+	r.mu.Unlock()
+	if st != nil {
+		close(st)
+	}
+	if rel != nil {
+		<-rel
+	}
+	return r.Storage.SaveSnapshot(snap)
+}
+
+func (r *releaseSnapshotStorage) saveCalls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func TestInstallSnapshotConcurrentLeaderChangeDuplicateAndAppendEntries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("DuplicateCoalescedAndNotAckedEarly", func(t *testing.T) {
+		t.Parallel()
+		net := transport.NewSimNet(testSeed(t), clock.NewReal())
+		defer net.Close()
+		fwd := &lateHandler{}
+		tr := net.Register("n1", fwd)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		st := &releaseSnapshotStorage{Storage: NewMemStorage(), startedCh: started, releaseCh: release}
+
+		n, err := NewNode(Config{
+			ID:                 "n1",
+			Peers:              []snapshot.Member{{ID: "n1", Role: snapshot.MemberVoter}, {ID: "n2", Role: snapshot.MemberVoter}},
+			HeartbeatInterval:  30 * time.Millisecond,
+			ElectionTimeoutMin: 300 * time.Millisecond,
+			ElectionTimeoutMax: 600 * time.Millisecond,
+			Clock:              clock.NewReal(),
+			Transport:          tr,
+			Storage:            st,
+		})
+		require.NoError(t, err)
+		fwd.set(n)
+		n.Start()
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			n.Stop()
+		}()
+
+		req := &raftkvv1.InstallSnapshotRequest{
+			Term:              1,
+			LeaderId:          "n2",
+			LastIncludedIndex: 6,
+			LastIncludedTerm:  1,
+			Membership: []*raftkvv1.Member{
+				{Id: "n1", Role: raftkvv1.MemberRole_MEMBER_ROLE_VOTER},
+				{Id: "n2", Role: raftkvv1.MemberRole_MEMBER_ROLE_VOTER},
+			},
+			Data: []byte("dup-snap"),
+			Done: true,
+		}
+
+		res1 := make(chan error, 1)
+		go func() {
+			_, rErr := n.HandleInstallSnapshot(context.Background(), req)
+			res1 <- rErr
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first SaveSnapshot did not start")
+		}
+
+		// Duplicate request during save must wait for durability (no early ack, no 2nd SaveSnapshot).
+		res2 := make(chan error, 1)
+		go func() {
+			_, rErr := n.HandleInstallSnapshot(context.Background(), req)
+			res2 <- rErr
+		}()
+
+		time.Sleep(80 * time.Millisecond)
+		select {
+		case rErr := <-res1:
+			t.Fatalf("first InstallSnapshot replied before durable: %v", rErr)
+		case rErr := <-res2:
+			t.Fatalf("duplicate InstallSnapshot replied before durable: %v", rErr)
+		default:
+		}
+		require.Equal(t, 1, st.saveCalls())
+
+		close(release)
+		require.NoError(t, <-res1)
+		require.NoError(t, <-res2)
+		require.Equal(t, 1, st.saveCalls())
+
+		status, err := n.Status(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, uint64(6), status.SnapshotIndex)
+	})
+
+	t.Run("LeaderChangeHigherTermDuringSave", func(t *testing.T) {
+		t.Parallel()
+		net := transport.NewSimNet(testSeed(t), clock.NewReal())
+		defer net.Close()
+		fwd := &lateHandler{}
+		tr := net.Register("n1", fwd)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		st := &releaseSnapshotStorage{Storage: NewMemStorage(), startedCh: started, releaseCh: release}
+
+		n, err := NewNode(Config{
+			ID:                 "n1",
+			Peers:              []snapshot.Member{{ID: "n1", Role: snapshot.MemberVoter}, {ID: "n2", Role: snapshot.MemberVoter}, {ID: "n3", Role: snapshot.MemberVoter}},
+			HeartbeatInterval:  30 * time.Millisecond,
+			ElectionTimeoutMin: 300 * time.Millisecond,
+			ElectionTimeoutMax: 600 * time.Millisecond,
+			Clock:              clock.NewReal(),
+			Transport:          tr,
+			Storage:            st,
+		})
+		require.NoError(t, err)
+		fwd.set(n)
+		n.Start()
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			n.Stop()
+		}()
+
+		type rpcOut struct {
+			resp *raftkvv1.InstallSnapshotResponse
+			err  error
+		}
+		outCh := make(chan rpcOut, 1)
+		go func() {
+			resp, rErr := n.HandleInstallSnapshot(context.Background(), &raftkvv1.InstallSnapshotRequest{
+				Term:              1,
+				LeaderId:          "n2",
+				LastIncludedIndex: 5,
+				LastIncludedTerm:  1,
+				Data:              []byte("term1-snap"),
+				Done:              true,
+			})
+			outCh <- rpcOut{resp: resp, err: rErr}
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SaveSnapshot did not start")
+		}
+
+		// Higher term leader n3 takes over while Term 1 snapshot save is running.
+		aeResp, err := n.HandleAppendEntries(context.Background(), &raftkvv1.AppendEntriesRequest{
+			Term:     2,
+			LeaderId: "n3",
+		})
+		require.NoError(t, err)
+		require.True(t, aeResp.GetSuccess())
+
+		close(release)
+		out := <-outCh
+		require.NoError(t, out.err)
+		require.Equal(t, uint64(2), out.resp.GetTerm(), "must return new Term 2 so old leader steps down")
+
+		status, err := n.Status(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), status.Term)
+		require.Equal(t, "n3", status.LeaderID)
+		require.Equal(t, uint64(0), status.SnapshotIndex, "stale term-1 snapshot must not install after term changed")
+	})
+
+	t.Run("AppendEntriesAdvancesCommitPastSnapDuringSave", func(t *testing.T) {
+		t.Parallel()
+		net := transport.NewSimNet(testSeed(t), clock.NewReal())
+		defer net.Close()
+		fwd := &lateHandler{}
+		tr := net.Register("n1", fwd)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		st := &releaseSnapshotStorage{Storage: NewMemStorage(), startedCh: started, releaseCh: release}
+
+		n, err := NewNode(Config{
+			ID:                 "n1",
+			Peers:              []snapshot.Member{{ID: "n1", Role: snapshot.MemberVoter}, {ID: "n2", Role: snapshot.MemberVoter}},
+			HeartbeatInterval:  30 * time.Millisecond,
+			ElectionTimeoutMin: 300 * time.Millisecond,
+			ElectionTimeoutMax: 600 * time.Millisecond,
+			Clock:              clock.NewReal(),
+			Transport:          tr,
+			Storage:            st,
+		})
+		require.NoError(t, err)
+		fwd.set(n)
+		n.Start()
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			n.Stop()
+		}()
+
+		outCh := make(chan error, 1)
+		go func() {
+			_, rErr := n.HandleInstallSnapshot(context.Background(), &raftkvv1.InstallSnapshotRequest{
+				Term:              1,
+				LeaderId:          "n2",
+				LastIncludedIndex: 4,
+				LastIncludedTerm:  1,
+				Data:              []byte("snap-4"),
+				Done:              true,
+			})
+			outCh <- rErr
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SaveSnapshot did not start")
+		}
+
+		var entries []*raftkvv1.LogEntry
+		for i := uint64(1); i <= 6; i++ {
+			entries = append(entries, &raftkvv1.LogEntry{Index: i, Term: 1, Kind: raftkvv1.EntryKind_ENTRY_KIND_NORMAL, Data: []byte("k")})
+		}
+		aeResp, err := n.HandleAppendEntries(context.Background(), &raftkvv1.AppendEntriesRequest{
+			Term:         1,
+			LeaderId:     "n2",
+			Entries:      entries,
+			LeaderCommit: 6,
+		})
+		require.NoError(t, err)
+		require.True(t, aeResp.GetSuccess())
+
+		close(release)
+		require.NoError(t, <-outCh)
+
+		status, err := n.Status(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, uint64(6), status.CommitIndex)
+		require.Equal(t, uint64(6), status.LastLogIndex)
+		require.Equal(t, uint64(0), status.SnapshotIndex, "must not overwrite committed entries 1..6 with older snapshot 4")
+	})
+}
+
+func TestStopDuringBackgroundSnapshotSaveNoHangNoLeak(t *testing.T) {
+	t.Parallel()
+
+	t.Run("LocalSnapshot", func(t *testing.T) {
+		t.Parallel()
+		net := transport.NewSimNet(testSeed(t), clock.NewReal())
+		defer net.Close()
+		fwd := &lateHandler{}
+		tr := net.Register("n1", fwd)
+
+		started := make(chan struct{})
+		var once sync.Once
+		st := &blockingSnapshotStorage{
+			Storage:   NewMemStorage(),
+			delay:     200 * time.Millisecond,
+			startedCh: started,
+			startOnce: &once,
+		}
+		n, err := NewNode(Config{
+			ID:        "n1",
+			Peers:     []snapshot.Member{{ID: "n1", Role: snapshot.MemberVoter}},
+			Clock:     clock.NewReal(),
+			Transport: tr,
+			Storage:   st,
+		})
+		require.NoError(t, err)
+		fwd.set(n)
+		n.Start()
+
+		require.Eventually(t, func() bool {
+			status, sErr := n.Status(context.Background())
+			return sErr == nil && status.Role == RoleLeader
+		}, 2*time.Second, 10*time.Millisecond)
+		idx, _, err := n.Propose(context.Background(), wal.EntryNormal, []byte("x"))
+		require.NoError(t, err)
+
+		snapDone := make(chan error, 1)
+		go func() {
+			snapDone <- n.Snapshot(context.Background(), idx, []byte("body"))
+		}()
+		<-started
+
+		stopDone := make(chan struct{})
+		go func() {
+			n.Stop()
+			close(stopDone)
+		}()
+		require.ErrorIs(t, <-snapDone, ErrNodeStopped)
+		select {
+		case <-stopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stop() hung while local snapshot save was in flight")
+		}
+	})
+
+	t.Run("InstallSnapshot", func(t *testing.T) {
+		t.Parallel()
+		net := transport.NewSimNet(testSeed(t), clock.NewReal())
+		defer net.Close()
+		fwd := &lateHandler{}
+		tr := net.Register("n1", fwd)
+
+		started := make(chan struct{})
+		var once sync.Once
+		st := &blockingSnapshotStorage{
+			Storage:   NewMemStorage(),
+			delay:     200 * time.Millisecond,
+			startedCh: started,
+			startOnce: &once,
+		}
+		n, err := NewNode(Config{
+			ID:        "n1",
+			Peers:     []snapshot.Member{{ID: "n1", Role: snapshot.MemberVoter}, {ID: "n2", Role: snapshot.MemberVoter}},
+			Clock:     clock.NewReal(),
+			Transport: tr,
+			Storage:   st,
+		})
+		require.NoError(t, err)
+		fwd.set(n)
+		n.Start()
+
+		isDone := make(chan error, 1)
+		go func() {
+			_, rErr := n.HandleInstallSnapshot(context.Background(), &raftkvv1.InstallSnapshotRequest{
+				Term:              1,
+				LeaderId:          "n2",
+				LastIncludedIndex: 5,
+				LastIncludedTerm:  1,
+				Data:              []byte("body"),
+				Done:              true,
+			})
+			isDone <- rErr
+		}()
+		<-started
+
+		stopDone := make(chan struct{})
+		go func() {
+			n.Stop()
+			close(stopDone)
+		}()
+		require.ErrorIs(t, <-isDone, ErrNodeStopped)
+		select {
+		case <-stopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stop() hung while InstallSnapshot save was in flight")
+		}
+	})
+}
+
+func TestSnapshotCrashRecoveryAllStages(t *testing.T) {
+	t.Parallel()
+
+	members := []snapshot.Member{
+		{ID: "n1", RaftAddr: "n1", Role: snapshot.MemberVoter},
+	}
+
+	makeEntries := func(from, to, term uint64) []wal.Entry {
+		var out []wal.Entry
+		for i := from; i <= to; i++ {
+			out = append(out, wal.Entry{
+				Index: i,
+				Term:  term,
+				Kind:  wal.EntryNormal,
+				Data:  []byte(fmt.Sprintf("val-%d", i)),
+			})
+		}
+		return out
+	}
+
+	openNodeFromDir := func(t *testing.T, dir string) (*Node, *wal.WAL, *snapshot.Store) {
+		t.Helper()
+		w, rec, err := wal.Open(wal.Options{
+			Dir:         filepath.Join(dir, "wal"),
+			SegmentSize: 128,
+			SyncPolicy:  wal.SyncAlways,
+		})
+		require.NoError(t, err)
+		snaps, err := snapshot.NewStore(filepath.Join(dir, "snap"), 2, nil)
+		require.NoError(t, err)
+		ws, err := NewWALStorage(w, rec, snaps)
+		require.NoError(t, err)
+
+		net := transport.NewSimNet(testSeed(t), clock.NewReal())
+		t.Cleanup(net.Close)
+		fwd := &lateHandler{}
+		tr := net.Register("n1", fwd)
+
+		n, err := NewNode(Config{
+			ID:        "n1",
+			Peers:     members,
+			Clock:     clock.NewReal(),
+			Transport: tr,
+			Storage:   ws,
+		})
+		require.NoError(t, err)
+		fwd.set(n)
+		return n, w, snaps
+	}
+
+	// Stage 1: Crash before save / leftover *.tmp file only.
+	t.Run("BeforeSaveWithLeftoverTmp", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		w, _, err := wal.Open(wal.Options{Dir: filepath.Join(dir, "wal"), SegmentSize: 128, SyncPolicy: wal.SyncAlways})
+		require.NoError(t, err)
+		require.NoError(t, w.SaveHardState(wal.HardState{Term: 1, VotedFor: "n1", CommitIndex: 4}))
+		require.NoError(t, w.AppendEntries(makeEntries(1, 4, 1)))
+		require.NoError(t, w.Close())
+
+		snapDir := filepath.Join(dir, "snap")
+		require.NoError(t, os.MkdirAll(snapDir, 0o750))
+		tmpPath := filepath.Join(snapDir, snapshot.Filename(1, 3)+".tmp")
+		require.NoError(t, os.WriteFile(tmpPath, []byte("partial-temp"), 0o600))
+
+		n, openedW, _ := openNodeFromDir(t, dir)
+		defer func() { require.NoError(t, openedW.Close()) }()
+		require.Equal(t, uint64(0), n.snapshotIndex)
+		require.Equal(t, uint64(4), n.commitIndex)
+		require.Len(t, n.entries, 4)
+	})
+
+	// Stage 2: Crash right after atomic rename (snapshot durable, no WAL SnapshotMarker yet).
+	t.Run("AfterRenameBeforeWALMarker", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		w, _, err := wal.Open(wal.Options{Dir: filepath.Join(dir, "wal"), SegmentSize: 128, SyncPolicy: wal.SyncAlways})
+		require.NoError(t, err)
+		require.NoError(t, w.SaveHardState(wal.HardState{Term: 1, VotedFor: "n1", CommitIndex: 5}))
+		require.NoError(t, w.AppendEntries(makeEntries(1, 5, 1)))
+		require.NoError(t, w.Close())
+
+		snaps, err := snapshot.NewStore(filepath.Join(dir, "snap"), 2, nil)
+		require.NoError(t, err)
+		_, err = snaps.Save(snapshot.Snapshot{
+			Header: snapshot.Header{Index: 3, Term: 1, Membership: members},
+			Body:   []byte("snap-3-body"),
+		})
+		require.NoError(t, err)
+
+		n, openedW, _ := openNodeFromDir(t, dir)
+		defer func() { require.NoError(t, openedW.Close()) }()
+		require.Equal(t, uint64(3), n.snapshotIndex)
+		require.Equal(t, uint64(5), n.commitIndex)
+		require.Len(t, n.entries, 2)
+		require.Equal(t, uint64(4), n.entries[0].Index)
+		require.Equal(t, uint64(5), n.entries[1].Index)
+		require.NotNil(t, n.latestSnap)
+		require.Equal(t, []byte("snap-3-body"), n.latestSnap.Body)
+	})
+
+	// Stage 3: Crash after WAL SnapshotMarker, before CompactWAL (old WAL segments still present).
+	t.Run("AfterWALMarkerBeforeCompaction", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		w, rec, err := wal.Open(wal.Options{Dir: filepath.Join(dir, "wal"), SegmentSize: 128, SyncPolicy: wal.SyncAlways})
+		require.NoError(t, err)
+		snaps, err := snapshot.NewStore(filepath.Join(dir, "snap"), 2, nil)
+		require.NoError(t, err)
+		ws, err := NewWALStorage(w, rec, snaps)
+		require.NoError(t, err)
+
+		require.NoError(t, ws.SaveHardState(wal.HardState{Term: 1, VotedFor: "n1", CommitIndex: 6}))
+		require.NoError(t, ws.AppendEntries(makeEntries(1, 6, 1)))
+		require.NoError(t, ws.SaveSnapshot(snapshot.Snapshot{
+			Header: snapshot.Header{Index: 4, Term: 1, Membership: members},
+			Body:   []byte("snap-4-body"),
+		}))
+		// Crash before CompactWAL: multiple WAL segments remain on disk.
+		segsBefore := w.SegmentFiles()
+		require.Greater(t, len(segsBefore), 1)
+		require.NoError(t, ws.Close())
+
+		n, openedW, _ := openNodeFromDir(t, dir)
+		defer func() { require.NoError(t, openedW.Close()) }()
+		require.Equal(t, uint64(4), n.snapshotIndex)
+		require.Equal(t, uint64(6), n.commitIndex)
+		require.Len(t, n.entries, 2)
+		require.Equal(t, uint64(5), n.entries[0].Index)
+		require.Equal(t, uint64(6), n.entries[1].Index)
+	})
+
+	// Stage 4: Crash after CompactWAL, plus InstallSnapshot crash before TruncateAfter(0).
+	t.Run("AfterCompactionAndDivergentSuffix", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		w, rec, err := wal.Open(wal.Options{Dir: filepath.Join(dir, "wal"), SegmentSize: 128, SyncPolicy: wal.SyncAlways})
+		require.NoError(t, err)
+		snaps, err := snapshot.NewStore(filepath.Join(dir, "snap"), 2, nil)
+		require.NoError(t, err)
+		ws, err := NewWALStorage(w, rec, snaps)
+		require.NoError(t, err)
+
+		require.NoError(t, ws.SaveHardState(wal.HardState{Term: 1, VotedFor: "n1", CommitIndex: 4}))
+		require.NoError(t, ws.AppendEntries(makeEntries(1, 8, 1)))
+		require.NoError(t, ws.SaveSnapshot(snapshot.Snapshot{
+			Header: snapshot.Header{Index: 5, Term: 1, Membership: members},
+			Body:   []byte("snap-5-body"),
+		}))
+		require.NoError(t, ws.CompactWAL(5))
+		require.NoError(t, ws.Close())
+
+		n, openedW, _ := openNodeFromDir(t, dir)
+		require.Equal(t, uint64(5), n.snapshotIndex)
+		require.Equal(t, uint64(5), n.commitIndex)
+		require.Len(t, n.entries, 3)
+		require.NoError(t, openedW.Close())
+
+		// Also verify InstallSnapshot crash before TruncateAfter(0) discards stale Term 1 suffix.
+		dir2 := t.TempDir()
+		w2, rec2, err := wal.Open(wal.Options{Dir: filepath.Join(dir2, "wal"), SegmentSize: 128, SyncPolicy: wal.SyncAlways})
+		require.NoError(t, err)
+		snaps2, err := snapshot.NewStore(filepath.Join(dir2, "snap"), 2, nil)
+		require.NoError(t, err)
+		ws2, err := NewWALStorage(w2, rec2, snaps2)
+		require.NoError(t, err)
+		require.NoError(t, ws2.SaveHardState(wal.HardState{Term: 2, CommitIndex: 3}))
+		require.NoError(t, ws2.AppendEntries(makeEntries(1, 8, 1)))
+		require.NoError(t, ws2.SaveSnapshot(snapshot.Snapshot{
+			Header: snapshot.Header{Index: 5, Term: 2, Membership: members},
+			Body:   []byte("snap-5-term2"),
+		}))
+		require.NoError(t, ws2.Close())
+
+		n2, openedW2, _ := openNodeFromDir(t, dir2)
+		defer func() { require.NoError(t, openedW2.Close()) }()
+		require.Equal(t, uint64(5), n2.snapshotIndex)
+		require.Equal(t, uint64(2), n2.snapshotTerm)
+		require.Empty(t, n2.entries, "conflicting Term 1 entries after Term 2 snapshot must be discarded on recovery")
+	})
 }
