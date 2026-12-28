@@ -144,9 +144,9 @@ func executeBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 
 	cOpts := client.Options{
 		Addrs:       addrs,
-		BaseBackoff: 15 * time.Millisecond,
-		MaxBackoff:  250 * time.Millisecond,
-		MaxAttempts: 5,
+		BaseBackoff: 50 * time.Millisecond,
+		MaxBackoff:  time.Second,
+		MaxAttempts: 10,
 		RPCTimeout:  5 * time.Second,
 	}
 	if !cfg.insecureDev {

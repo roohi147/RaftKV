@@ -26,6 +26,7 @@ type stubKVServer struct {
 	raftkvv1.UnimplementedKVServiceServer
 	raftkvv1.UnimplementedAdminServiceServer
 
+	nodeID     string
 	leaderAddr string
 	isLeader   bool
 	putCalls   atomic.Int32
@@ -60,8 +61,12 @@ func (s *stubKVServer) Status(_ context.Context, _ *raftkvv1.StatusRequest) (*ra
 	if s.isLeader {
 		role = "leader"
 	}
+	nid := s.nodeID
+	if nid == "" {
+		nid = "n"
+	}
 	return &raftkvv1.StatusResponse{
-		NodeId:           "n",
+		NodeId:           nid,
 		Role:             role,
 		LeaderId:         "n2",
 		LeaderClientAddr: s.leaderAddr,
@@ -206,4 +211,39 @@ func TestClientConcurrentWritesSingleInstanceNoStaleSeq(t *testing.T) {
 	for wErr := range errCh {
 		require.NoError(t, wErr)
 	}
+}
+
+func TestClientHandlesUnresolvableLeaderHint(t *testing.T) {
+	t.Parallel()
+
+	const unresolvableHint = "n2.invalid:8001"
+	n1Srv := &stubKVServer{nodeID: "n1", isLeader: false, leaderAddr: unresolvableHint}
+	n2Srv := &stubKVServer{nodeID: "n2", isLeader: true, leaderAddr: unresolvableHint}
+	n3Srv := &stubKVServer{nodeID: "n3", isLeader: false, leaderAddr: unresolvableHint}
+
+	n1Addr := startStubServer(t, n1Srv)
+	n2Addr := startStubServer(t, n2Srv)
+	n3Addr := startStubServer(t, n3Srv)
+
+	c, err := New(Options{
+		Addrs:       []string{n1Addr, n2Addr, n3Addr},
+		BaseBackoff: 5 * time.Millisecond,
+		MaxBackoff:  20 * time.Millisecond,
+		MaxAttempts: 5,
+		RPCTimeout:  500 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	// Put initially hits n1 (seed 0), receives unresolvable hint "n2.invalid:8001",
+	// and must fall back to reachable seeds to locate n2 rather than looping on the bad hint.
+	_, err = c.Put(context.Background(), "docker-k", []byte("v1"))
+	require.NoError(t, err)
+	require.Equal(t, n2Addr, c.LeaderAddr())
+
+	// Subsequent Put should hit n2 directly and not retry n1/n3/bad hint.
+	prevN2 := n2Srv.putCalls.Load()
+	_, err = c.Put(context.Background(), "docker-k2", []byte("v2"))
+	require.NoError(t, err)
+	require.Equal(t, prevN2+1, n2Srv.putCalls.Load())
 }

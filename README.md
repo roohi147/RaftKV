@@ -86,14 +86,15 @@ make build
 # Generate local CA, node certs, client cert, and tokens.txt (for TLS mode)
 ./scripts/gen-certs.sh ./certs
 
-# Development mode (--insecure-dev) against local cluster
+# Development mode (--insecure-dev) against local or Docker Compose cluster
+# Pass all cluster addresses so client retries survive any single-node (including n1) crash:
 ./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev put greeting "hello raft"
-./bin/raftkv --addrs 127.0.0.1:8001 --insecure-dev get greeting
-./bin/raftkv --addrs 127.0.0.1:8001 --insecure-dev cas greeting "hello raft" "v2"
-./bin/raftkv --addrs 127.0.0.1:8001 --insecure-dev --json status
-./bin/raftkv --addrs 127.0.0.1:8001 --insecure-dev members
-./bin/raftkv --addrs 127.0.0.1:8001 --insecure-dev transfer-leader n2
-./bin/raftkv --addrs 127.0.0.1:8001 --insecure-dev backup -o cluster.snap
+./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev get greeting
+./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev cas greeting "hello raft" "v2"
+./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev --json status
+./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev members
+./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev transfer-leader n2
+./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev backup -o cluster.snap
 
 # Joining a fresh 4th node (starts passive as a learner when --bootstrap=false, then promoted via add-node)
 ./bin/raftkv-server --node-id n4 --raft-addr 127.0.0.1:7004 --client-addr 127.0.0.1:8004 \

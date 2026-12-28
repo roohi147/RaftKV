@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,7 +85,9 @@ type Client struct {
 	closed     bool
 	leaderAddr string
 	seedIdx    int
+	seedSet    map[string]struct{}
 	nodeAddrs  map[string]string
+	badAddrs   map[string]time.Time
 	conns      map[string]*grpc.ClientConn
 }
 
@@ -144,6 +147,11 @@ func New(opts Options) (*Client, error) {
 		rng = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())) //nolint:gosec // backoff jitter, not crypto
 	}
 
+	seedSet := make(map[string]struct{}, len(seeds))
+	for _, s := range seeds {
+		seedSet[s] = struct{}{}
+	}
+
 	return &Client{
 		seeds:           seeds,
 		clientID:        cid,
@@ -158,7 +166,9 @@ func New(opts Options) (*Client, error) {
 		rng:             rng,
 		writeSem:        make(chan struct{}, 1),
 		leaderAddr:      seeds[0],
+		seedSet:         seedSet,
 		nodeAddrs:       make(map[string]string),
+		badAddrs:        make(map[string]time.Time),
 		conns:           make(map[string]*grpc.ClientConn),
 	}, nil
 }
@@ -343,10 +353,15 @@ func (c *Client) statusFromAddr(ctx context.Context, addr string) (*raftkvv1.Sta
 	if resp.GetNodeId() != "" {
 		c.nodeAddrs[resp.GetNodeId()] = addr
 	}
-	if resp.GetLeaderClientAddr() != "" {
-		c.leaderAddr = resp.GetLeaderClientAddr()
-	} else if resp.GetRole() == "leader" {
+	switch {
+	case resp.GetRole() == "leader":
+		// Keep the proven reachable address we actually queried instead of
+		// overwriting it with an internal/unresolvable advertised client addr.
 		c.leaderAddr = addr
+	case resp.GetLeaderId() != "" && c.nodeAddrs[resp.GetLeaderId()] != "" && !c.isBadAddrLocked(c.nodeAddrs[resp.GetLeaderId()]):
+		c.leaderAddr = c.nodeAddrs[resp.GetLeaderId()]
+	case resp.GetLeaderClientAddr() != "" && !c.isBadAddrLocked(resp.GetLeaderClientAddr()):
+		c.leaderAddr = resp.GetLeaderClientAddr()
 	}
 	c.mu.Unlock()
 	return resp, nil
@@ -508,7 +523,15 @@ func (c *Client) pickTarget() string {
 	if c.leaderAddr != "" {
 		return c.leaderAddr
 	}
-	addr := c.seeds[c.seedIdx%len(c.seeds)]
+	n := len(c.seeds)
+	for range n {
+		addr := c.seeds[c.seedIdx%n]
+		c.seedIdx++
+		if !c.isBadAddrLocked(addr) {
+			return addr
+		}
+	}
+	addr := c.seeds[c.seedIdx%n]
 	c.seedIdx++
 	return addr
 }
@@ -540,38 +563,107 @@ func (c *Client) candidateAddrs() []string {
 	return out
 }
 
+const (
+	badAddrTTL = 30 * time.Second
+	badSeedTTL = 500 * time.Millisecond
+)
+
+func (c *Client) isBadAddrLocked(addr string) bool {
+	exp, ok := c.badAddrs[addr]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(c.badAddrs, addr)
+		return false
+	}
+	return true
+}
+
+func (c *Client) markBadAddr(addr string) {
+	if addr == "" {
+		return
+	}
+	var deadConn *grpc.ClientConn
+	c.mu.Lock()
+	if _, isSeed := c.seedSet[addr]; isSeed {
+		c.badAddrs[addr] = time.Now().Add(badSeedTTL)
+	} else {
+		c.badAddrs[addr] = time.Now().Add(badAddrTTL)
+	}
+	if conn, ok := c.conns[addr]; ok {
+		delete(c.conns, addr)
+		deadConn = conn
+	}
+	if c.leaderAddr == addr {
+		c.leaderAddr = ""
+	}
+	c.mu.Unlock()
+
+	if deadConn != nil {
+		if err := deadConn.Close(); err != nil {
+			// Best-effort teardown of an unreachable channel; caller retries via healthy seeds.
+			return
+		}
+	}
+}
+
+func hostResolvable(ctx context.Context, addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return true
+	}
+	if host == "" || net.ParseIP(host) != nil {
+		return true
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	addrs, lookupErr := net.DefaultResolver.LookupHost(lookupCtx, host)
+	return lookupErr == nil && len(addrs) > 0
+}
+
 func (c *Client) updateLeaderFromErr(ctx context.Context, failedAddr string, err error) {
 	st, ok := status.FromError(err)
+	if ok && (st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded) {
+		c.markBadAddr(failedAddr)
+	}
 	if ok && st.Code() == codes.FailedPrecondition {
 		for _, det := range st.Details() {
 			hint, isHint := det.(*raftkvv1.LeaderHint)
 			if !isHint {
 				continue
 			}
-			if hint.GetLeaderClientAddr() != "" {
-				c.mu.Lock()
-				c.leaderAddr = hint.GetLeaderClientAddr()
-				if hint.GetLeaderId() != "" {
-					c.nodeAddrs[hint.GetLeaderId()] = hint.GetLeaderClientAddr()
-				}
-				c.mu.Unlock()
-				return
-			}
 			if hint.GetLeaderId() != "" {
 				c.mu.Lock()
 				knownAddr := c.nodeAddrs[hint.GetLeaderId()]
-				c.mu.Unlock()
-				if knownAddr != "" {
-					c.mu.Lock()
+				knownOK := knownAddr != "" && knownAddr != failedAddr && !c.isBadAddrLocked(knownAddr)
+				if knownOK {
 					c.leaderAddr = knownAddr
 					c.mu.Unlock()
 					return
 				}
+				c.mu.Unlock()
+			}
+			hintAddr := hint.GetLeaderClientAddr()
+			if hintAddr != "" && hintAddr != failedAddr {
+				c.mu.Lock()
+				alreadyBad := c.isBadAddrLocked(hintAddr)
+				c.mu.Unlock()
+				if !alreadyBad && hostResolvable(ctx, hintAddr) {
+					c.mu.Lock()
+					c.leaderAddr = hintAddr
+					if hint.GetLeaderId() != "" {
+						c.nodeAddrs[hint.GetLeaderId()] = hintAddr
+					}
+					c.mu.Unlock()
+					return
+				}
+				c.markBadAddr(hintAddr)
 			}
 		}
 	}
 
-	// Probe seeds briefly so unknown node_id hints or leader failures discover the new leader.
+	// Probe seeds briefly so unresolvable hints, unknown node_id hints, or leader crashes discover the active leader.
 	c.rotateTarget(failedAddr)
 	probeCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
@@ -580,7 +672,7 @@ func (c *Client) updateLeaderFromErr(ctx context.Context, failedAddr string, err
 			continue
 		}
 		resp, sErr := c.statusFromAddr(probeCtx, s)
-		if sErr == nil && (resp.GetRole() == "leader" || resp.GetLeaderClientAddr() != "") {
+		if sErr == nil && resp.GetRole() == "leader" {
 			return
 		}
 	}

@@ -11,10 +11,10 @@ services:
       - --client-addr=:8001
       - --admin-addr=:9001
       - --peers=n1=n1:7001,n2=n2:7001,n3=n3:7001
-      - --client-peers=n1=n1:8001,n2=n2:8001,n3=n3:8001
+      - --client-peers=n1=127.0.0.1:8001,n2=127.0.0.1:8002,n3=127.0.0.1:8003
       - --data-dir=/var/lib/raftkv/data
       - --bootstrap
-      - --fsync=batch
+      - --fsync=always
       - --insecure-dev
     ports:
       - "8001:8001"
@@ -41,10 +41,10 @@ services:
       - --client-addr=:8001
       - --admin-addr=:9001
       - --peers=n1=n1:7001,n2=n2:7001,n3=n3:7001
-      - --client-peers=n1=n1:8001,n2=n2:8001,n3=n3:8001
+      - --client-peers=n1=127.0.0.1:8001,n2=127.0.0.1:8002,n3=127.0.0.1:8003
       - --data-dir=/var/lib/raftkv/data
       - --bootstrap
-      - --fsync=batch
+      - --fsync=always
       - --insecure-dev
     ports:
       - "8002:8001"
@@ -71,10 +71,10 @@ services:
       - --client-addr=:8001
       - --admin-addr=:9001
       - --peers=n1=n1:7001,n2=n2:7001,n3=n3:7001
-      - --client-peers=n1=n1:8001,n2=n2:8001,n3=n3:8001
+      - --client-peers=n1=127.0.0.1:8001,n2=127.0.0.1:8002,n3=127.0.0.1:8003
       - --data-dir=/var/lib/raftkv/data
       - --bootstrap
-      - --fsync=batch
+      - --fsync=always
       - --insecure-dev
     ports:
       - "8003:8001"
@@ -93,7 +93,7 @@ services:
     image: prom/prometheus:v2.55.1
     container_name: raftkv-prometheus
     volumes:
-      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/prometheus.3node.yml:/etc/prometheus/prometheus.yml:ro
       - raftkv-prom-data:/prometheus
     ports:
       - "9090:9090"
@@ -109,6 +109,7 @@ services:
     ports:
       - "3000:3000"
     volumes:
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
       - ../grafana/dashboard.json:/var/lib/grafana/dashboards/raftkv.json:ro
     networks:
       - raftkv-net

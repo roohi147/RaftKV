@@ -43,7 +43,7 @@ start_node() {
     --client-peers="${CLIENT_PEERS}" \
     --data-dir="${WORK_DIR}/n${i}" \
     --bootstrap \
-    --fsync=batch \
+    --fsync=always \
     --snapshot-threshold=500 \
     --insecure-dev \
     --log-level=warn \
