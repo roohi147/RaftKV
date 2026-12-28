@@ -33,11 +33,15 @@ type KVInput struct {
 }
 
 // KVOutput represents the observable return value of a KV operation.
+// Uncertain is true when the RPC timed out or failed mid-flight so the server
+// outcome was not observed; the operation may have taken effect at any point
+// after Call, or not at all.
 type KVOutput struct {
-	Found   bool
-	Value   string
-	Deleted bool
-	Swapped bool
+	Found     bool
+	Value     string
+	Deleted   bool
+	Swapped   bool
+	Uncertain bool
 }
 
 // KeyState is the sequential state for a single key partition.
@@ -60,6 +64,25 @@ func KVModel() porcupine.Model {
 			out, okOut := output.(KVOutput)
 			if !okSt || !okIn || !okOut {
 				return false, state
+			}
+
+			if out.Uncertain {
+				switch in.Op {
+				case OpPut:
+					return true, KeyState{Present: true, Value: in.Value}
+				case OpGet:
+					return true, st
+				case OpDelete:
+					return true, KeyState{Present: false, Value: ""}
+				case OpCAS:
+					match := st.Present == in.ExpectPresent && (!in.ExpectPresent || st.Value == in.Expected)
+					if match {
+						return true, KeyState{Present: true, Value: in.Value}
+					}
+					return true, st
+				default:
+					return false, state
+				}
 			}
 
 			switch in.Op {
@@ -106,16 +129,20 @@ func KVModel() porcupine.Model {
 			if !okIn || !okOut {
 				return "invalid"
 			}
+			suffix := ""
+			if out.Uncertain {
+				suffix = " [uncertain]"
+			}
 			switch in.Op {
 			case OpPut:
-				return fmt.Sprintf("Put(%q, %q)", in.Key, in.Value)
+				return fmt.Sprintf("Put(%q, %q)%s", in.Key, in.Value, suffix)
 			case OpGet:
-				return fmt.Sprintf("Get(%q) -> (%t, %q)", in.Key, out.Found, out.Value)
+				return fmt.Sprintf("Get(%q) -> (%t, %q)%s", in.Key, out.Found, out.Value, suffix)
 			case OpDelete:
-				return fmt.Sprintf("Delete(%q) -> %t", in.Key, out.Deleted)
+				return fmt.Sprintf("Delete(%q) -> %t%s", in.Key, out.Deleted, suffix)
 			case OpCAS:
-				return fmt.Sprintf("CAS(%q, present=%t exp=%q, new=%q) -> swapped=%t (%t, %q)",
-					in.Key, in.ExpectPresent, in.Expected, in.Value, out.Swapped, out.Found, out.Value)
+				return fmt.Sprintf("CAS(%q, present=%t exp=%q, new=%q) -> swapped=%t (%t, %q)%s",
+					in.Key, in.ExpectPresent, in.Expected, in.Value, out.Swapped, out.Found, out.Value, suffix)
 			default:
 				return "unknown"
 			}

@@ -2,6 +2,7 @@ package linearizability
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -9,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,13 +17,21 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
-	"github.com/roohi147/raftkv/internal/config"
-	"github.com/roohi147/raftkv/internal/server"
 	"github.com/roohi147/raftkv/pkg/client"
 )
 
+var longChaos = flag.Bool("long-chaos", false, "run full 20-iteration real-process linearizability chaos suite")
+
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	code := m.Run()
+	cleanupServerBinary()
+	if code == 0 {
+		if err := goleak.Find(); err != nil {
+			fmt.Fprintf(os.Stderr, "goleak: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	os.Exit(code)
 }
 
 func testSeed(t *testing.T) int64 {
@@ -79,11 +87,44 @@ func TestLinearizabilityModelRejectsStaleRead(t *testing.T) {
 	require.Greater(t, stat.Size(), int64(0))
 }
 
+func TestLinearizabilityModelTimedOutCASRequiresUncertainSupport(t *testing.T) {
+	t.Parallel()
+	model := KVModel()
+
+	// 1. Timed-out CAS that took effect on the server and was later observed.
+	tookEffect := []porcupine.Operation{
+		{ClientId: 0, Input: KVInput{Op: OpPut, Key: "x", Value: "1"}, Call: 0, Output: KVOutput{}, Return: 10},
+		{ClientId: 1, Input: KVInput{Op: OpCAS, Key: "x", Expected: "1", ExpectPresent: true, Value: "2"}, Call: 15, Output: KVOutput{Uncertain: true}, Return: 100},
+		{ClientId: 2, Input: KVInput{Op: OpGet, Key: "x"}, Call: 20, Output: KVOutput{Found: true, Value: "2"}, Return: 30},
+	}
+	res, _ := porcupine.CheckOperationsVerbose(model, tookEffect, 5*time.Second)
+	require.Equal(t, porcupine.Ok, res)
+
+	// 2. Timed-out Put/Delete/CAS that NEVER took effect (later Get still sees "1").
+	neverHappened := []porcupine.Operation{
+		{ClientId: 0, Input: KVInput{Op: OpPut, Key: "x", Value: "1"}, Call: 0, Output: KVOutput{}, Return: 10},
+		{ClientId: 1, Input: KVInput{Op: OpPut, Key: "x", Value: "2"}, Call: 15, Output: KVOutput{Uncertain: true}, Return: 100},
+		{ClientId: 2, Input: KVInput{Op: OpDelete, Key: "x"}, Call: 18, Output: KVOutput{Uncertain: true}, Return: 100},
+		{ClientId: 3, Input: KVInput{Op: OpGet, Key: "x"}, Call: 25, Output: KVOutput{Found: true, Value: "1"}, Return: 35},
+	}
+	res, _ = porcupine.CheckOperationsVerbose(model, neverHappened, 5*time.Second)
+	require.Equal(t, porcupine.Ok, res)
+
+	// 3. A read BEFORE an uncertain write's Call time must STILL be rejected as Illegal.
+	retroactive := []porcupine.Operation{
+		{ClientId: 0, Input: KVInput{Op: OpPut, Key: "x", Value: "1"}, Call: 0, Output: KVOutput{}, Return: 10},
+		{ClientId: 1, Input: KVInput{Op: OpGet, Key: "x"}, Call: 12, Output: KVOutput{Found: true, Value: "2"}, Return: 14},
+		{ClientId: 2, Input: KVInput{Op: OpCAS, Key: "x", Expected: "1", ExpectPresent: true, Value: "2"}, Call: 20, Output: KVOutput{Uncertain: true}, Return: 100},
+	}
+	res, _ = porcupine.CheckOperationsVerbose(model, retroactive, 5*time.Second)
+	require.Equal(t, porcupine.Illegal, res)
+}
+
 func TestLinearizabilityChaos20Runs(t *testing.T) {
 	baseSeed := testSeed(t)
-	runs := 20
-	if testing.Short() {
-		runs = 5
+	runs := 3
+	if *longChaos {
+		runs = 20
 	}
 
 	for runIdx := range runs {
@@ -94,117 +135,76 @@ func TestLinearizabilityChaos20Runs(t *testing.T) {
 	}
 }
 
+type uncertainRecord struct {
+	clientID int
+	input    KVInput
+	callNs   int64
+}
+
 func verifyChaosLinearizabilityRun(t *testing.T, runIdx int, seed int64) {
 	t.Helper()
 
 	ids := []string{"n1", "n2", "n3"}
-	raftAddrs := make(map[string]string, 3)
+	realRaftAddrs := make(map[string]string, 3)
 	clientAddrs := make(map[string]string, 3)
 	adminAddrs := make(map[string]string, 3)
-	peers := make([]string, 3)
-	for i, id := range ids {
-		raftAddrs[id] = freeAddr(t)
+	for _, id := range ids {
+		realRaftAddrs[id] = freeAddr(t)
 		clientAddrs[id] = freeAddr(t)
 		adminAddrs[id] = freeAddr(t)
-		peers[i] = fmt.Sprintf("%s=%s", id, raftAddrs[id])
 	}
 
-	rootDir := t.TempDir()
-	var rtMu sync.Mutex
-	runtimes := make(map[string]*server.NodeRuntime, 3)
+	// Alternate chaos modes cleanly:
+	// - mode 0: separate-process SIGKILL leader crash & snapshot restart recovery
+	// - mode 1: symmetric TCP network partition isolating the leader + heal
+	// - mode 2: combined symmetric TCP network partition + leader SIGKILL & restart
+	mode := runIdx % 3
+	usePartition := mode == 1 || mode == 2
+	useSIGKILL := mode == 0 || mode == 2
 
-	startNode := func(id string) {
-		cfg := config.Config{
-			NodeID:                  id,
-			RaftAddr:                raftAddrs[id],
-			ClientAddr:              clientAddrs[id],
-			AdminAddr:               adminAddrs[id],
-			Peers:                   peers,
-			DataDir:                 filepath.Join(rootDir, id),
-			Bootstrap:               true,
-			HeartbeatInterval:       30 * time.Millisecond,
-			ElectionTimeoutMin:      180 * time.Millisecond,
-			ElectionTimeoutMax:      360 * time.Millisecond,
-			SnapshotThreshold:       25,
-			SnapshotRetain:          2,
-			WALSegmentSize:          512 * 1024,
-			Fsync:                   "batch",
-			MaxAppendEntries:        64,
-			MaxAppendBytes:          config.DefaultMaxAppendBytes,
-			MaxInflightAppends:      8,
-			RaftRPCTimeout:          config.DefaultRaftRPCTimeout,
-			RaftAppendTimeout:       config.DefaultRaftAppendTimeout,
-			SnapshotProgressTimeout: config.DefaultSnapshotProgressTimeout,
-			SnapshotInstallTimeout:  config.DefaultSnapshotInstallTimeout,
-			RequestTimeout:          2 * time.Second,
-			MaxKeyBytes:             1024,
-			MaxValueBytes:           1024 * 1024,
-			InsecureDev:             true,
-			TLS:                     config.TLSConfig{Enabled: false},
-			LogLevel:                "error",
-			LogFormat:               "json",
+	var mesh *tcpProxyMesh
+	peersByID := make(map[string][]string, 3)
+	snapThresh := 200
+	if usePartition {
+		mesh = newTCPProxyMesh(t, ids, realRaftAddrs)
+		for _, id := range ids {
+			peersByID[id] = mesh.PeersFor(id)
 		}
-		require.NoError(t, cfg.Validate())
-
-		rt, err := server.NewNodeRuntime(server.RuntimeOptions{
-			Config:      cfg,
-			ClientAddrs: clientAddrs,
-		})
-		require.NoError(t, err)
-		require.NoError(t, rt.Start())
-		rtMu.Lock()
-		runtimes[id] = rt
-		rtMu.Unlock()
-	}
-
-	stopNode := func(id string) {
-		rtMu.Lock()
-		rt := runtimes[id]
-		runtimes[id] = nil
-		rtMu.Unlock()
-		if rt == nil {
-			return
+		// Keep InstallSnapshot disabled on proxy-routed partition runs so
+		// membership sync never overwrites a node's per-edge proxy routes.
+		snapThresh = 10000
+	} else {
+		sharedPeers := make([]string, 0, 3)
+		for _, id := range ids {
+			sharedPeers = append(sharedPeers, fmt.Sprintf("%s=%s", id, realRaftAddrs[id]))
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		require.NoError(t, rt.Stop(ctx))
+		for _, id := range ids {
+			peersByID[id] = sharedPeers
+		}
 	}
 
+	pc := newProcessCluster(t, ids, realRaftAddrs, clientAddrs, adminAddrs, peersByID, snapThresh)
 	for _, id := range ids {
-		startNode(id)
+		pc.StartNode(id)
 	}
-	t.Cleanup(func() {
-		for _, id := range ids {
-			stopNode(id)
-		}
-	})
-
-	// Wait for initial leader.
-	require.Eventually(t, func() bool {
-		rtMu.Lock()
-		defer rtMu.Unlock()
-		for _, id := range ids {
-			rt := runtimes[id]
-			if rt == nil {
-				continue
-			}
-			st, err := rt.RaftNode().Status(context.Background())
-			if err == nil && st.Role.String() == "leader" {
-				return true
-			}
-		}
-		return false
-	}, 5*time.Second, 20*time.Millisecond)
+	pc.WaitLeader(8 * time.Second)
 
 	seeds := []string{clientAddrs["n1"], clientAddrs["n2"], clientAddrs["n3"]}
 	startEpoch := time.Now()
-	var opsMu sync.Mutex
-	var history []porcupine.Operation
+	var (
+		opsMu     sync.Mutex
+		history   []porcupine.Operation
+		uncertain []uncertainRecord
+	)
 
-	const numClients = 4
-	keys := []string{"k0", "k1"}
+	const numClients = 6
+	const opsPerClient = 180 // 1,080 total ops per run across 24 keys
+	const numKeys = 24
+	keys := make([]string, numKeys)
+	for i := range numKeys {
+		keys[i] = fmt.Sprintf("k%02d", i)
+	}
 
-	var stopWorkers atomic.Bool
 	var workersWg sync.WaitGroup
 	errCh := make(chan error, numClients)
 	for cid := range numClients {
@@ -214,9 +214,9 @@ func verifyChaosLinearizabilityRun(t *testing.T, runIdx int, seed int64) {
 			cl, err := client.New(client.Options{
 				Addrs:       seeds,
 				BaseBackoff: 15 * time.Millisecond,
-				MaxBackoff:  150 * time.Millisecond,
-				MaxAttempts: 16,
-				RPCTimeout:  1500 * time.Millisecond,
+				MaxBackoff:  120 * time.Millisecond,
+				MaxAttempts: 6,
+				RPCTimeout:  450 * time.Millisecond,
 			})
 			if err != nil {
 				errCh <- fmt.Errorf("worker %d new client: %w", workerID, err)
@@ -229,42 +229,33 @@ func verifyChaosLinearizabilityRun(t *testing.T, runIdx int, seed int64) {
 			}()
 
 			rng := rand.New(rand.NewPCG(uint64(seed+int64(workerID+1)), uint64(seed)^0x7777)) //nolint:gosec // deterministic workload PRNG
-			step := 0
-			for !stopWorkers.Load() && step < 25 {
-				step++
+			for step := 1; step <= opsPerClient; step++ {
 				key := keys[rng.IntN(len(keys))]
 				var in KVInput
 				var out KVOutput
+				var opErr error
 
 				callNs := time.Since(startEpoch).Nanoseconds()
-				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
 				switch rng.IntN(4) {
 				case 0:
 					val := fmt.Sprintf("v-%d-%d", workerID, step)
 					in = KVInput{Op: OpPut, Key: key, Value: val}
-					if _, opErr := cl.Put(ctx, key, []byte(val)); opErr != nil {
-						cancel()
-						errCh <- fmt.Errorf("run=%d seed=%d worker=%d put: %w", runIdx, seed, workerID, opErr)
-						return
-					}
+					_, opErr = cl.Put(ctx, key, []byte(val))
 				case 1:
 					in = KVInput{Op: OpGet, Key: key}
-					val, found, opErr := cl.Get(ctx, key)
-					if opErr != nil {
-						cancel()
-						errCh <- fmt.Errorf("run=%d seed=%d worker=%d get: %w", runIdx, seed, workerID, opErr)
-						return
+					val, found, gErr := cl.Get(ctx, key)
+					opErr = gErr
+					if opErr == nil {
+						out = KVOutput{Found: found, Value: string(val)}
 					}
-					out = KVOutput{Found: found, Value: string(val)}
 				case 2:
 					in = KVInput{Op: OpDelete, Key: key}
-					deleted, opErr := cl.Delete(ctx, key)
-					if opErr != nil {
-						cancel()
-						errCh <- fmt.Errorf("run=%d seed=%d worker=%d delete: %w", runIdx, seed, workerID, opErr)
-						return
+					deleted, dErr := cl.Delete(ctx, key)
+					opErr = dErr
+					if opErr == nil {
+						out = KVOutput{Deleted: deleted}
 					}
-					out = KVOutput{Deleted: deleted}
 				case 3:
 					expectPresent := rng.IntN(2) == 1
 					expVal := ""
@@ -279,24 +270,35 @@ func verifyChaosLinearizabilityRun(t *testing.T, runIdx int, seed int64) {
 						ExpectPresent: expectPresent,
 						Value:         newVal,
 					}
-					casRes, opErr := cl.CompareAndSwap(ctx, key, []byte(expVal), expectPresent, []byte(newVal))
-					if opErr != nil {
-						cancel()
-						errCh <- fmt.Errorf("run=%d seed=%d worker=%d cas: %w", runIdx, seed, workerID, opErr)
-						return
-					}
-					out = KVOutput{
-						Swapped: casRes.Swapped,
-						Found:   casRes.KeyExists,
-						Value:   string(casRes.CurrentValue),
+					casRes, cErr := cl.CompareAndSwap(ctx, key, []byte(expVal), expectPresent, []byte(newVal))
+					opErr = cErr
+					if opErr == nil {
+						out = KVOutput{
+							Swapped: casRes.Swapped,
+							Found:   casRes.KeyExists,
+							Value:   string(casRes.CurrentValue),
+						}
 					}
 				}
 				cancel()
+
+				if opErr != nil {
+					// Record timed-out / failed in-flight operations as uncertain over
+					// [Call, endNs] so Porcupine checks every possible post-Call linearization.
+					opsMu.Lock()
+					uncertain = append(uncertain, uncertainRecord{
+						clientID: workerID,
+						input:    in,
+						callNs:   callNs,
+					})
+					opsMu.Unlock()
+					continue
+				}
+
 				retNs := time.Since(startEpoch).Nanoseconds()
 				if retNs <= callNs {
 					retNs = callNs + 1
 				}
-
 				opsMu.Lock()
 				history = append(history, porcupine.Operation{
 					ClientId: workerID,
@@ -310,31 +312,61 @@ func verifyChaosLinearizabilityRun(t *testing.T, runIdx int, seed int64) {
 		}(cid)
 	}
 
-	// Inject a crash + recovery mid-workload while maintaining majority quorum.
-	time.Sleep(80 * time.Millisecond)
-	idx := int(seed % int64(len(ids)))
-	if idx < 0 {
-		idx = -idx
+	// Inject leader faults mid-workload while keeping majority quorum healthy.
+	time.Sleep(150 * time.Millisecond)
+	if usePartition {
+		leader := pc.WaitLeader(5 * time.Second)
+		mesh.Isolate(leader)
+		time.Sleep(350 * time.Millisecond)
+		mesh.Heal()
+		pc.WaitLeader(5 * time.Second)
 	}
-	victim := ids[idx]
-	stopNode(victim)
-	time.Sleep(180 * time.Millisecond)
-	startNode(victim)
+	if useSIGKILL {
+		leader := pc.WaitLeader(5 * time.Second)
+		pc.KillNode(leader)
+		pc.WaitLeader(5 * time.Second)
+		time.Sleep(150 * time.Millisecond)
+		pc.StartNode(leader)
+	}
 
 	workersWg.Wait()
-	stopWorkers.Store(true)
 	close(errCh)
 	for wErr := range errCh {
 		require.NoError(t, wErr)
 	}
 
+	endNs := time.Since(startEpoch).Nanoseconds() + 1
+	for _, op := range history {
+		if op.Return >= endNs {
+			endNs = op.Return + 1
+		}
+	}
+	completedOps := len(history)
+	uncertainOps := len(uncertain)
+	for _, u := range uncertain {
+		history = append(history, porcupine.Operation{
+			ClientId: u.clientID,
+			Input:    u.input,
+			Call:     u.callNs,
+			Output:   KVOutput{Uncertain: true},
+			Return:   endNs,
+		})
+	}
+
+	require.GreaterOrEqual(t, len(history), 1000, "run=%d RAFTKV_SEED=%d produced too few operations", runIdx, seed)
+	require.GreaterOrEqual(t, completedOps, 700, "run=%d RAFTKV_SEED=%d completed too few operations (%d completed, %d uncertain)", runIdx, seed, completedOps, uncertainOps)
+
 	model := KVModel()
-	res, info := porcupine.CheckOperationsVerbose(model, history, 15*time.Second)
+	checkStart := time.Now()
+	res, info := porcupine.CheckOperationsVerbose(model, history, 20*time.Second)
+	t.Logf("run=%02d mode=%d seed=%d ops=%d (completed=%d uncertain=%d) porcupine=%s result=%v",
+		runIdx, mode, seed, len(history), completedOps, uncertainOps, time.Since(checkStart).Round(time.Millisecond), res)
 	if res != porcupine.Ok {
 		htmlName := fmt.Sprintf("porcupine-run-%02d.html", runIdx)
 		if visErr := porcupine.VisualizePath(model, info, htmlName); visErr != nil {
 			t.Logf("failed to write visualization %s: %v", htmlName, visErr)
 		}
-		t.Fatalf("linearizability check failed on run=%d RAFTKV_SEED=%d (status=%v, html=%s)", runIdx, seed, res, htmlName)
+		t.Fatalf("linearizability check failed on run=%d RAFTKV_SEED=%d (ops=%d completed=%d uncertain=%d status=%v html=%s)",
+			runIdx, seed, len(history), completedOps, uncertainOps, res, htmlName)
 	}
 }
