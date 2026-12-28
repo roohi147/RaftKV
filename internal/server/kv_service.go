@@ -230,23 +230,16 @@ func (a *adminServiceServer) TransferLeadership(ctx context.Context, req *raftkv
 }
 
 func (a *adminServiceServer) TriggerSnapshot(ctx context.Context, _ *raftkvv1.TriggerSnapshotRequest) (*raftkvv1.TriggerSnapshotResponse, error) {
-	a.rt.mu.Lock()
-	idx := a.rt.appliedIdx
-	a.rt.mu.Unlock()
-	body, err := a.rt.store.Snapshot()
+	idx, snapTerm, _, body, err := a.rt.captureStoreSnapshot()
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "encode snapshot: %v", err)
 	}
 	if snapErr := a.rt.raftNode.Snapshot(ctx, idx, body); snapErr != nil {
 		return nil, a.rt.mapRaftError(ctx, snapErr)
 	}
-	st, err := a.rt.raftNode.Status(ctx)
-	if err != nil {
-		return nil, a.rt.mapRaftError(ctx, err)
-	}
 	return &raftkvv1.TriggerSnapshotResponse{
-		Index: st.SnapshotIndex,
-		Term:  st.Term,
+		Index: idx,
+		Term:  snapTerm,
 	}, nil
 }
 

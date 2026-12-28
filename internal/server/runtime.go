@@ -86,6 +86,7 @@ type NodeRuntime struct {
 	applyExecMu   sync.Mutex
 	mu            sync.Mutex
 	appliedIdx    uint64
+	appliedTerm   uint64
 	sinceSnap     uint64
 	applyWaiters  map[uint64]applyWaiter
 	recentApplied map[uint64]applyOutcome
@@ -147,7 +148,7 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 	}
 
 	kvStore := kv.NewStore()
-	var snapIdx uint64
+	var snapIdx, snapTerm uint64
 	latestSnap, snapErr := snapStore.LoadLatest()
 	if snapErr == nil {
 		if resErr := kvStore.Restore(latestSnap.Body); resErr != nil {
@@ -155,6 +156,7 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 			return nil, fmt.Errorf("server: restore snapshot state: %w", resErr)
 		}
 		snapIdx = latestSnap.Header.Index
+		snapTerm = latestSnap.Header.Term
 	} else if !errors.Is(snapErr, snapshot.ErrNotFound) {
 		cleanupOnErr()
 		return nil, fmt.Errorf("server: load latest snapshot: %w", snapErr)
@@ -192,6 +194,7 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		metricsReg:       mReg,
 		applyCh:          applyCh,
 		appliedIdx:       snapIdx,
+		appliedTerm:      snapTerm,
 		startupCommitIdx: max(recState.HardState.CommitIndex, snapIdx),
 		applyWaiters:     make(map[uint64]applyWaiter),
 		recentApplied:    make(map[uint64]applyOutcome),
@@ -555,25 +558,39 @@ func (rt *NodeRuntime) publishMetrics() {
 	}
 }
 
-func (rt *NodeRuntime) consistentBackupSnapshot(ctx context.Context) (snapshot.Snapshot, error) {
-	st, err := rt.raftNode.Status(ctx)
+// captureStoreSnapshot captures the KV state machine bytes, membership, and
+// applied (index, term) atomically under applyExecMu -> mu so manual snapshots
+// and backups never pair state with an older or newer index.
+func (rt *NodeRuntime) captureStoreSnapshot() (uint64, uint64, []snapshot.Member, []byte, error) {
+	rt.applyExecMu.Lock()
+	defer rt.applyExecMu.Unlock()
+
+	body, err := rt.store.Snapshot()
 	if err != nil {
+		return 0, 0, nil, nil, err
+	}
+	members := rt.store.Membership()
+
+	rt.mu.Lock()
+	idx := rt.appliedIdx
+	term := rt.appliedTerm
+	rt.mu.Unlock()
+	return idx, term, members, body, nil
+}
+
+func (rt *NodeRuntime) consistentBackupSnapshot(ctx context.Context) (snapshot.Snapshot, error) {
+	if _, err := rt.raftNode.Status(ctx); err != nil {
 		return snapshot.Snapshot{}, rt.mapRaftError(ctx, err)
 	}
-	rt.applyExecMu.Lock()
-	body, snapErr := rt.store.Snapshot()
-	rt.mu.Lock()
-	idx := max(rt.appliedIdx, st.SnapshotIndex)
-	rt.mu.Unlock()
-	rt.applyExecMu.Unlock()
-	if snapErr != nil {
-		return snapshot.Snapshot{}, status.Errorf(codes.Internal, "encode backup state: %v", snapErr)
+	idx, term, members, body, err := rt.captureStoreSnapshot()
+	if err != nil {
+		return snapshot.Snapshot{}, status.Errorf(codes.Internal, "encode backup state: %v", err)
 	}
 	return snapshot.Snapshot{
 		Header: snapshot.Header{
 			Index:      idx,
-			Term:       st.Term,
-			Membership: st.Members,
+			Term:       term,
+			Membership: members,
 		},
 		Body: body,
 	}, nil
@@ -581,16 +598,20 @@ func (rt *NodeRuntime) consistentBackupSnapshot(ctx context.Context) (snapshot.S
 
 func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 	if msg.SnapshotValid {
+		// Hold applyExecMu across stale check, store.Restore, and appliedIdx update
+		// so captureStoreSnapshot never observes pre-restore data with post-restore index
+		// or vice versa. Lock order is always applyExecMu -> mu.
+		rt.applyExecMu.Lock()
 		rt.mu.Lock()
 		stale := msg.Snapshot.Header.Index <= rt.appliedIdx
 		rt.mu.Unlock()
 		if stale {
+			rt.applyExecMu.Unlock()
 			return
 		}
-		rt.applyExecMu.Lock()
 		err := rt.store.Restore(msg.Snapshot.Body)
-		rt.applyExecMu.Unlock()
 		if err != nil {
+			rt.applyExecMu.Unlock()
 			rt.logger.Error("server: failed to apply incoming snapshot", "index", msg.Snapshot.Header.Index, "err", err)
 			return
 		}
@@ -598,6 +619,7 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 
 		rt.mu.Lock()
 		rt.appliedIdx = msg.Snapshot.Header.Index
+		rt.appliedTerm = msg.Snapshot.Header.Term
 		rt.sinceSnap = 0
 		for idx, w := range rt.applyWaiters {
 			if idx <= rt.appliedIdx {
@@ -607,6 +629,7 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 		}
 		rt.notifyReadBarriersLocked()
 		rt.mu.Unlock()
+		rt.applyExecMu.Unlock()
 		return
 	}
 
@@ -616,6 +639,8 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 	rt.cachedTerm.Store(msg.CommandTerm)
 
 	var res kv.ApplyResult
+	// Hold applyExecMu until appliedIdx/appliedTerm (and any periodic snapshot capture)
+	// finish updating under mu, preventing any gap between store mutation and appliedIdx.
 	rt.applyExecMu.Lock()
 	if msg.CommandKind == wal.EntryNormal && len(msg.Command) > 0 {
 		cmd, err := kv.DecodeCommand(msg.Command)
@@ -632,10 +657,10 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 		}
 		cancel()
 	}
-	rt.applyExecMu.Unlock()
 
 	rt.mu.Lock()
 	rt.appliedIdx = msg.CommandIndex
+	rt.appliedTerm = msg.CommandTerm
 	rt.sinceSnap++
 	if w, ok := rt.applyWaiters[msg.CommandIndex]; ok {
 		delete(rt.applyWaiters, msg.CommandIndex)
@@ -650,8 +675,16 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 	}
 	rt.mu.Unlock()
 
+	var (
+		body    []byte
+		snapErr error
+	)
 	if takeSnap {
-		body, snapErr := rt.store.Snapshot()
+		body, snapErr = rt.store.Snapshot()
+	}
+	rt.applyExecMu.Unlock()
+
+	if takeSnap {
 		if snapErr != nil {
 			rt.logger.Error("server: encode snapshot failed", "index", msg.CommandIndex, "err", snapErr)
 			return
