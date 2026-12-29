@@ -157,7 +157,15 @@ func (s *Store) Save(snap Snapshot) (finalPath string, retErr error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	data, err := EncodeSnapshot(snap)
+	if len(snap.Body) > MaxBodySize {
+		return "", fmt.Errorf("%w: body size %d exceeds max %d", ErrCorruptSnapshot, len(snap.Body), MaxBodySize)
+	}
+	hdr := snap.Header
+	hdr.Version = HeaderVersion
+	hdr.BodyLen = uint64(len(snap.Body))
+	hdr.BodyCRC32C = crc32.Checksum(snap.Body, castagnoliTable)
+
+	hdrBytes, err := EncodeHeader(hdr)
 	if err != nil {
 		return "", err
 	}
@@ -178,7 +186,10 @@ func (s *Store) Save(snap Snapshot) (finalPath string, retErr error) {
 		}
 	}()
 
-	if _, err := f.Write(data); err != nil {
+	if _, err := f.Write(hdrBytes); err != nil {
+		return "", fmt.Errorf("snapshot: write header: %w", err)
+	}
+	if _, err := f.Write(snap.Body); err != nil {
 		return "", fmt.Errorf("snapshot: write snapshot: %w", err)
 	}
 	if err := f.Sync(); err != nil {

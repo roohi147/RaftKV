@@ -1,7 +1,6 @@
 package transport
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -437,8 +436,9 @@ func (g *GRPCTransport) AppendEntries(ctx context.Context, req *raftkvv1.AppendE
 // InstallSnapshot implements client-streaming raftkvv1.RaftServiceServer.
 func (g *GRPCTransport) InstallSnapshot(stream grpc.ClientStreamingServer[raftkvv1.InstallSnapshotRequest, raftkvv1.InstallSnapshotResponse]) error {
 	var (
-		first *raftkvv1.InstallSnapshotRequest
-		buf   bytes.Buffer
+		first      *raftkvv1.InstallSnapshotRequest
+		chunks     [][]byte
+		totalBytes int
 	)
 
 	for {
@@ -452,22 +452,23 @@ func (g *GRPCTransport) InstallSnapshot(stream grpc.ClientStreamingServer[raftkv
 		if first == nil {
 			first = chunk
 		}
-		if buf.Len() < 0 || chunk.GetOffset() != uint64(buf.Len()) { //nolint:gosec // bytes.Buffer.Len is always >= 0
-			return status.Errorf(codes.InvalidArgument, "unexpected snapshot chunk offset %d (expected %d)", chunk.GetOffset(), buf.Len())
+		if totalBytes < 0 || chunk.GetOffset() != uint64(totalBytes) { //nolint:gosec // totalBytes is non-negative accumulator
+			return status.Errorf(codes.InvalidArgument, "unexpected snapshot chunk offset %d (expected %d)", chunk.GetOffset(), totalBytes)
 		}
 		maxRecvBytes := g.maxSnapBytes
 		if maxRecvBytes <= 0 {
 			maxRecvBytes = maxStreamSnapshotBytes
 		}
-		if buf.Len()+len(chunk.GetData()) > maxRecvBytes {
+		if totalBytes+len(chunk.GetData()) > maxRecvBytes {
 			g.opts.Logger.Error("transport: incoming snapshot exceeds 512 MiB stream limit",
 				"snapshot_index", first.GetLastIncludedIndex(),
-				"accumulated_bytes", buf.Len()+len(chunk.GetData()),
+				"accumulated_bytes", totalBytes+len(chunk.GetData()),
 				"max_bytes", maxRecvBytes,
 			)
 			return status.Errorf(codes.InvalidArgument, "snapshot exceeds max size %d", maxRecvBytes)
 		}
-		buf.Write(chunk.GetData())
+		chunks = append(chunks, chunk.GetData())
+		totalBytes += len(chunk.GetData())
 		if chunk.GetDone() {
 			break
 		}
@@ -477,6 +478,14 @@ func (g *GRPCTransport) InstallSnapshot(stream grpc.ClientStreamingServer[raftkv
 		return status.Error(codes.InvalidArgument, "empty InstallSnapshot stream")
 	}
 
+	// Assemble exact-size slice rather than using bytes.Buffer, whose power-of-2 growth
+	// doubles 256+ MiB snapshots straight to a 512 MiB allocation.
+	assembled := make([]byte, 0, totalBytes)
+	for i, c := range chunks {
+		assembled = append(assembled, c...)
+		chunks[i] = nil
+	}
+
 	fullReq := &raftkvv1.InstallSnapshotRequest{
 		Term:              first.GetTerm(),
 		LeaderId:          first.GetLeaderId(),
@@ -484,7 +493,7 @@ func (g *GRPCTransport) InstallSnapshot(stream grpc.ClientStreamingServer[raftkv
 		LastIncludedTerm:  first.GetLastIncludedTerm(),
 		Membership:        first.GetMembership(),
 		Offset:            0,
-		Data:              buf.Bytes(),
+		Data:              assembled,
 		Done:              true,
 	}
 	resp, err := g.opts.Handler.HandleInstallSnapshot(stream.Context(), fullReq)

@@ -1,0 +1,14 @@
+# Large-State Benchmark (after-fix): 64 MiB KV state (128 x 512 KiB), 3 nodes on /var/tmp, snapshot_threshold=1500, 8 clients, 128 B writes, fsync=always
+Preloaded 128 keys x 524288 bytes (64.0 MiB)
+| Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| after-fix-run1 | 2333 | 0 | 233.3 | 21.61 | 36.96 | 90.17 | 1809.41 |
+run=1 leader_changes_delta=3 retained_snap_files=6
+| Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| after-fix-run2 | 1700 | 0 | 170.0 | 21.66 | 55.68 | 136.19 | 4472.83 |
+run=2 leader_changes_delta=0 retained_snap_files=6
+| Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| after-fix-run3 | 1635 | 0 | 163.5 | 21.09 | 58.34 | 264.96 | 3137.53 |
+run=3 leader_changes_delta=3 retained_snap_files=6

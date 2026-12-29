@@ -2150,13 +2150,15 @@ func (n *Node) handleLocalSnapshot(m snapInbound) {
 	}
 
 	snapMembers := n.membersUpToIndex(m.index)
+	// Node.Snapshot already copied body into m.body before enqueueing; reuse it
+	// directly so large snapshots do not allocate/copy hundreds of MiB on the loop.
 	snap := snapshot.Snapshot{
 		Header: snapshot.Header{
 			Index:      m.index,
 			Term:       term,
 			Membership: snapMembers,
 		},
-		Body: append([]byte(nil), m.body...),
+		Body: m.body,
 	}
 
 	n.localSnapSaving = true

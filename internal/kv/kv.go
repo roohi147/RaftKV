@@ -302,15 +302,28 @@ func (s *Store) Snapshot() ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	// Precompute exact serialized byte length so large snapshots allocate once.
+	estSize := 4 + 2 + 4 + 4 + 4 // magic + ver + 3x section counts
+	keys := make([]string, 0, len(s.data))
+	for k, v := range s.data {
+		keys = append(keys, k)
+		estSize += 4 + len(k) + 4 + len(v)
+	}
+	clients := make([]string, 0, len(s.dedup))
+	for cid, node := range s.dedup {
+		clients = append(clients, cid)
+		estSize += 4 + len(cid) + 8 + 8 + 4 + 4 + len(node.entry.LastResult.CurrentValue)
+	}
+	for _, m := range s.membership {
+		estSize += 4 + len(m.ID) + 4 + len(m.RaftAddr) + 1
+	}
+
 	var buf bytes.Buffer
+	buf.Grow(estSize)
 	buf.WriteString(snapshotBodyMagic)
 	writeU16(&buf, snapshotBodyVer)
 
 	// 1. Deterministic KV map.
-	keys := make([]string, 0, len(s.data))
-	for k := range s.data {
-		keys = append(keys, k)
-	}
 	sort.Strings(keys)
 	writeU32(&buf, uint32(len(keys))) //nolint:gosec // map count fits uint32
 	for _, k := range keys {
@@ -319,10 +332,6 @@ func (s *Store) Snapshot() ([]byte, error) {
 	}
 
 	// 2. Deterministic Dedup table.
-	clients := make([]string, 0, len(s.dedup))
-	for cid := range s.dedup {
-		clients = append(clients, cid)
-	}
 	sort.Strings(clients)
 	writeU32(&buf, uint32(len(clients))) //nolint:gosec // session count fits uint32
 	for _, cid := range clients {

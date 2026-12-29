@@ -65,5 +65,5 @@ During `wal.Open`, segments are scanned sequentially in ascending `firstIndex` o
 
 ## 5. `fsync` Durability Trade-offs
 
-- **`always` (default):** Every `AppendEntries`, `SaveHardState`, and `SaveSnapshotMarker` calls `fsync` synchronously before returning. Guarantees every acknowledged Raft RPC survives sudden power loss.
-- **`batch` (2 ms group commit):** Concurrent writers append to the segment and wait up to `2 ms` for a coalesced `fsync`. Every writer still blocks until `fsync` completes before returning (preserving Raft durability-before-ack), trading up to `2 ms` of single-writer latency for higher multi-client throughput by amortizing disk syncs.
+- **`always` (default & recommended):** Every `AppendEntries`, `SaveHardState`, and `SaveSnapshotMarker` calls `fsync` synchronously before returning. Guarantees every acknowledged Raft RPC survives sudden power loss.
+- **`batch` (2 ms deferred-fsync window):** Appends wait up to `2 ms` inside `internal/wal`'s background sync loop before calling `fsync`. Every caller still blocks until `fsync` completes before returning (preserving Raft durability-before-ack). However, because Raft's single-goroutine event loop already coalesces concurrent proposals in memory before issuing a single sequential `WAL.AppendEntries` write, only one writer pushes to `batchCh` at a time, making `batch` behave as a fixed 2 ms sync delay rather than multi-writer group commit. Use `always` in normal deployments.

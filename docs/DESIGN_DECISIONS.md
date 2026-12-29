@@ -20,7 +20,7 @@ This document records the major architectural decisions in **RaftKV**, including
 - **Context:** Shared-memory mutexes across election timers, incoming peer RPCs, outbound RPC callbacks, client proposals, and commit advancement frequently cause deadlocks, lock-order inversions, and stale-term race bugs.
 - **Decision:** A **single dedicated goroutine (`Node.run()`)** owns ALL Raft consensus state (`currentTerm`, `votedFor`, `entries`, `commitIndex`, `members`, `nextIndex`, `matchIndex`, etc.). External callers and inbound gRPC handlers communicate strictly via typed channels (`inboundCh`, `rpcRespCh`, `appliedCh`). Outbound RPCs run in tracked goroutines (`rpcWg`) so stalled followers never block the loop, and consecutive proposals/reads coalesce in `dispatchInbound` while preserving FIFO order against non-proposal RPCs.
 - **Alternatives:** Mutex-guarded `Raft` struct with condition variables (`sync.Mutex` + `sync.Cond`).
-- **Consequences:** Zero lock-ordering bugs inside Raft, trivial deterministic replay with `FakeClock` + `SimNet`, and natural micro-batching of concurrent proposals into one WAL write and one `AppendEntries` RPC.
+- **Consequences:** Zero lock-ordering bugs inside Raft, deterministic replay when paired with `FakeClock` + `SimNet`, and natural micro-batching of concurrent proposals into one WAL write and one `AppendEntries` RPC. Outbound peer RPCs and `SaveSnapshot` disk writes execute in background goroutines and report back via `rpcRespCh` so slow followers or large snapshot `fsync`s do not stall heartbeats or elections.
 
 ---
 
@@ -29,7 +29,7 @@ This document records the major architectural decisions in **RaftKV**, including
 - **Context:** Relying on BoltDB, BadgerDB, RocksDB, or SQLite hides crash-recovery mechanics, log truncation conflicts, and compaction behind third-party abstractions.
 - **Decision:** Write a custom append-only segmented WAL (`internal/wal`) using little-endian framed records with Castagnoli CRC32C (`hash/crc32`) checksums (`HardState`, `Entry`, `SnapshotMarker`) and a standalone atomic snapshot store (`internal/snapshot`, write `*.tmp` -> `fsync` file -> `rename` -> `fsync` dir).
 - **Alternatives:** Embedded LSM/B-tree engines (Pebble, BoltDB, BadgerDB).
-- **Consequences:** Complete transparency and control over Raft log conflict truncation (`TruncateAfter` re-persists `HardState` and `SnapshotMarker`), torn-tail truncation vs. mid-log corruption refusal, segment compaction, and zero external storage dependencies. Trade-off: active working set fits in RAM (`kv.Store` in-memory map + periodic snapshots).
+- **Consequences:** Complete transparency and control over Raft log conflict truncation (`TruncateAfter` re-persists `HardState` and `SnapshotMarker`), torn-tail truncation vs. mid-log corruption refusal, segment compaction, and zero external storage dependencies. Concurrent `snapshot.Store.Save` calls are serialized, headers + bodies stream to temp files without duplicating full bodies, and `applyExecMu -> mu` ensures snapshots/backups never pair state with a mismatched `appliedIdx`. Trade-off: active working set fits in RAM (`kv.Store` in-memory map + periodic snapshots).
 
 ---
 
@@ -38,7 +38,7 @@ This document records the major architectural decisions in **RaftKV**, including
 - **Context:** Synchronous `fsync()` after every log write provides strict crash durability; a deferred flush window is sometimes used to amortize concurrent disk flushes.
 - **Decision:** Support `--fsync=always` (fsync every write immediately before returning) as the default, alongside `--fsync=batch` (a 2 ms background flush timer inside `internal/wal`). Both policies guarantee every client ACK happens **after** disk `fsync`.
 - **Alternatives:** Asynchronous buffered writes without `fsync` (unsafe on power loss — dropped committed entries violate Raft safety).
-- **Consequences:** Because Raft's single-goroutine event loop already batches concurrent client proposals (`dispatchInbound`) before calling `WAL.AppendEntries`, only a single WAL writer is active at a time, making `fsync=batch` a fixed 2 ms sync delay rather than multi-writer group commit. On fast SSDs/NVMe, `fsync=always` outperforms `batch` (`2,159.4` vs `1,508.6 ops/s` on 3-node 128 B writes) and is recommended for production use.
+- **Consequences:** Because Raft's single-goroutine event loop already batches concurrent client proposals (`dispatchInbound`) before calling `WAL.AppendEntries`, only a single WAL writer is active at a time, making `fsync=batch` a fixed 2 ms sync delay rather than multi-writer group commit. On fast SSDs/NVMe, `fsync=always` outperforms `batch` on 128 B writes (`2,084.3` vs `1,458.0 ops/s` 3-run median in `BENCHMARKS.md`) and is recommended and enabled by default in Compose and demos.
 
 ---
 
@@ -56,7 +56,7 @@ This document records the major architectural decisions in **RaftKV**, including
 - **Context:** Serving linearizable `Get` requests requires proving the answering node still holds cluster leadership and has applied all committed writes up to the read fence.
 - **Decision:** Implement **ReadIndex**: (1) reject reads on followers with `LeaderHint`, (2) require at least one committed entry in `currentTerm`, (3) confirm leadership via a coalesced quorum `AppendEntries` heartbeat round, and (4) wait until the state machine `appliedIdx >= readIndex` before reading `kv.Store`.
 - **Alternatives:** Time-bounded leader leases (avoiding read heartbeat RTTs by assuming bounded clock drift).
-- **Consequences:** **100% immune to clock skew, VM pauses, and GC stop-the-world stalls** — safety rests strictly on quorum RPCs rather than physical clocks. Peak 95%-read throughput reaches **6,472.3 ops/s** (2.23 ms p50) on 3 nodes due to read-probe coalescing.
+- **Consequences:** **100% immune to clock skew, VM pauses, and GC stop-the-world stalls** — safety rests strictly on quorum RPCs rather than physical clocks. Median 95%-read throughput reaches **5,330.3 ops/s** (2.18 ms p50) at 128 B and **7,621.9 ops/s** (1.74 ms p50) at 4 KB on 3 nodes due to read-probe coalescing.
 
 ---
 
@@ -83,4 +83,4 @@ This document records the major architectural decisions in **RaftKV**, including
 - **Context:** Network timeouts and leader crashes force retrying clients (`pkg/client`) to resend `Put`, `Delete`, and `CompareAndSwap` requests. Without idempotency, retried `CAS` or delayed duplicate writes break linearizability.
 - **Decision:** Assign every client session a UUID v4 `client_id` and monotonic `seq`. The `kv.Store` tracks `{LastSeq, LastResult, LastActiveUnixNano}` per client inside replicated state and snapshots (including cached deterministic `CAS` mismatches). Idle sessions > 1 hour expire **deterministically** using the leader's replicated entry `TimestampUnixNano`, never follower wall-clock time.
 - **Alternatives:** Best-effort at-least-once retries, or TTL expiry using local `time.Now()` during apply.
-- **Consequences:** Proven **exactly-once** state-machine semantics across retries and leader failovers (verified in integration tests and 20 Porcupine linearizability runs), with identical state convergence across every node regardless of clock skew.
+- **Consequences:** Enforces idempotent retry semantics across client retries and leader failovers (verified in duplicate-retry integration tests and 20 real-process Porcupine linearizability chaos runs), with identical state convergence across replicas regardless of clock skew.

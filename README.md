@@ -10,8 +10,8 @@
 
 ## Features
 
-- **Consensus Engine (`internal/raft`):** Single-goroutine deterministic event loop owning all Raft state, implementing Figure 2 elections/replication, PreVote (§9.6), CheckQuorum (§4.2.3), election `NoOp` / Figure 8 commit barrier (§5.4.2), fast log backtracking (`ConflictTerm`/`ConflictIndex`), batching & pipelining, chunked `InstallSnapshot` (§7 / Fig. 13), `ReadIndex` (§6.4), `TimeoutNow` leadership transfer (§3.10), and single-server learner-to-voter membership transitions (§4.1).
-- **Custom Storage (`internal/wal`, `internal/snapshot`, `internal/kv`):** Segmented CRC32C WAL with `always` and 2 ms group-commit `batch` fsync policies, torn-tail recovery truncation vs. strict mid-log corruption refusal, conflict truncation preserving `HardState`, atomic `*.tmp -> fsync -> rename -> fsync(dir)` snapshots with fallback recovery, and deterministic KV state machine (`Put`, `Get`, `Delete`, `CompareAndSwap`) with `(client_id, seq)` exactly-once deduplication expired via replicated leader timestamps.
+- **Consensus Engine (`internal/raft`):** Single-goroutine event loop owning all Raft state, implementing Figure 2 elections/replication, PreVote (§9.6), CheckQuorum (§4.2.3), election `NoOp` / Figure 8 commit barrier (§5.4.2), fast log backtracking (`ConflictTerm`/`ConflictIndex`), byte- & count-bounded batching and pipelining, chunked `InstallSnapshot` (§7 / Fig. 13), `ReadIndex` (§6.4), `TimeoutNow` leadership transfer (§3.10), and single-server learner-to-voter membership transitions (§4.1).
+- **Custom Storage (`internal/wal`, `internal/snapshot`, `internal/kv`):** Segmented CRC32C WAL with `always` (default) and 2 ms deferred-fsync `batch` policies, torn-tail recovery truncation vs. strict mid-log corruption refusal, conflict truncation preserving `HardState`, serialized atomic `*.tmp -> fsync -> rename -> fsync(dir)` snapshots with fallback recovery, and deterministic KV state machine (`Put`, `Get`, `Delete`, `CompareAndSwap`) with `(client_id, seq)` deduplication expired via replicated leader timestamps.
 - **Client & Operations (`pkg/client`, `cmd/raftkv`, `internal/server`, `internal/metrics`, `internal/security`):** Automatic leader discovery + `LeaderHint` following, full-jitter exponential backoff retries reusing `(client_id, seq)`, TLS 1.3 mTLS + constant-time bearer token auth, structured `slog` JSON logs with `node_id`/`term`/`role`/`request_id`, `/healthz`, `/readyz`, `/debug/pprof/`, 13 `raftkv_*` Prometheus metrics at `/metrics`, graceful `<10 s` shutdown via leadership transfer, and streaming `Backup` + `--restore`.
 
 ---
@@ -149,46 +149,52 @@ Precedence order: **CLI flags > environment variables (`RAFTKV_*`) > YAML file (
 
 ## Benchmarks & Profiling
 
-Measured using `bin/raftkv-bench` (`16` concurrent clients, `500` keys, localhost gRPC in WSL2 Ubuntu on Intel i7-1165G7, 8 GB RAM, `/tmp` virtualized ext4). Full 24-row matrix and methodology caveats live in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md).
+Measured using `bin/raftkv-bench` across **3 runs per scenario** (`16` concurrent clients, `500` keys, loopback gRPC in WSL2 Ubuntu on Intel i7-1165G7, 8 GB RAM). Full 24-row median/range matrix, 64 MiB large-state before/after results, raw logs in [docs/bench/](./docs/bench/), and methodology caveats live in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md).
 
-### Highlighted Scenarios
+### Highlighted Scenarios (3-Run Median and Min–Max Range)
 
-| Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 3n / 95r5w / 128B / always | 19419 | 0 | 6472.3 | 2.23 | 4.30 | 7.70 | 16.45 |
-| 3n / 50r50w / 128B / always | 12505 | 0 | 4168.2 | 3.37 | 7.69 | 10.71 | 17.34 |
-| 3n / 100w / 128B / always | 6492 | 0 | 2159.4 | 6.21 | 15.97 | 20.91 | 29.07 |
-| 3n / 100w / 128B / batch | 4527 | 0 | 1508.6 | 10.48 | 13.82 | 15.13 | 17.17 |
-| 5n / 95r5w / 128B / always | 14371 | 0 | 4790.2 | 3.08 | 5.95 | 8.51 | 11.78 |
+| Scenario | Errors (3 runs) | Throughput Median (Min–Max ops/s) | p50 Median (ms) | p95 Median (ms) | p99 Median (ms) | p99.9 Median (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 3n / 95r5w / 4096B / always | 0 | 7621.9 (6194.3–8266.8) | 1.74 | 4.41 | 8.15 | 17.21 |
+| 3n / 95r5w / 128B / always | 0 | 5330.3 (5108.9–7459.0) | 2.18 | 7.55 | 12.58 | 29.47 |
+| 3n / 50r50w / 128B / always | 0 | 3086.0 (2386.2–3467.3) | 4.25 | 11.37 | 17.71 | 41.66 |
+| 3n / 100w / 128B / always | 0 | 2084.3 (997.2–2093.5) | 6.31 | 17.45 | 32.35 | 50.11 |
+| 3n / 100w / 128B / batch | 0 | 1458.0 (1330.5–1694.6) | 10.98 | 14.80 | 20.18 | 27.17 |
+| 5n / 95r5w / 128B / always | 0 | 3580.4 (2277.7–5891.1) | 3.41 | 10.69 | 19.47 | 33.57 |
 
-### `pprof` Optimization Summary
+### `pprof` & Robustness Optimization Summary
 
-Coalescing queued client proposals (`dispatchInbound` -> `handleProposeBatch`) and `ReadIndex` bursts in the Raft event loop eliminated single-entry WAL sync serialization (`16 × 2 ms` serial waits), raising 16-client 3-node 128 B `batch` write throughput from **371.8 to 1,467.9 ops/s (+294.8%)** and lowering median latency from **44.67 ms to 11.13 ms (-75.1%)**.
+- **Event-loop coalescing (`Phase 11`):** Coalescing queued client proposals (`dispatchInbound` -> `handleProposeBatch`) and `ReadIndex` bursts in the Raft event loop eliminated single-entry WAL sync serialization (`16 × 2 ms` serial waits), raising 16-client 3-node 128 B `batch` write throughput from **371.8 to 1,467.9 ops/s (+294.8% vs. this project's own earlier unbatched version)** and lowering median latency from **44.67 ms to 11.13 ms (-75.1%)**.
+- **Async snapshot persistence (`fix/robustness`):** Offloading `SaveSnapshot` off the Raft event loop raised 64 MiB large-state 3-run median write throughput from **102.4 to 170.0 ops/s (+66.0%)** and cut median p99.9 tail latency from **5,959.68 ms to 3,137.53 ms (-47.4%)**. See [docs/POSTMORTEMS.md](./docs/POSTMORTEMS.md).
 
 ---
 
 ## Design Decisions & Testing Strategy
 
-- **Design Rationale:** See [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md) (9 ADRs covering Go, single-goroutine Raft, WAL, fsync policies, PreVote/CheckQuorum, ReadIndex, learners, gRPC, and dedup sessions) and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
-- **Deterministic Simulation (`internal/raft`, `SimNet` + `FakeClock`):** Drop, delay, reorder, duplicate, and asymmetric partitions verified with **`-race -count=50`** and `goleak.VerifyTestMain`.
-- **Chaos & Linearizability (`test/chaos`, `test/linearizability`):** Continuous 30-second multi-node WAL+Snapshot churn under packet loss plus **20 randomized live-cluster crash runs verified with Porcupine** across concurrent `Put`/`Get`/`Delete`/`CAS` workers.
+- **Design Rationale & Postmortems:** See [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md) (9 ADRs covering Go, single-goroutine Raft, WAL, fsync policies, PreVote/CheckQuorum, ReadIndex, learners, gRPC, and dedup sessions), [docs/POSTMORTEMS.md](./docs/POSTMORTEMS.md), and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+- **Seeded Fault Injection (`internal/raft`, `SimNet`):** Drop, delay, reorder, duplicate, and asymmetric partitions verified with **`-race -count=50`** (plus `FakeClock` timer tests) and `goleak.VerifyTestMain`.
+- **Chaos & Linearizability (`test/chaos`, `test/linearizability`):** Continuous 30-second multi-node WAL+Snapshot churn under packet loss plus **20 real-process chaos runs (`-long-chaos`, 1,080 ops/run) with leader `SIGKILL`s, symmetric TCP network partitions, and uncertain timed-out operations checked with Porcupine** across concurrent `Put`/`Get`/`Delete`/`CAS` workers.
 - **Native Fuzzing:** `FuzzDecodeRecord` (`internal/wal`, 60s) and `FuzzDecodeHeader` (`internal/snapshot`, 60s) with 0 crashes.
-- **Verified Coverage & Quality Gates:** `golangci-lint` (0 issues), `go vet` clean, `govulncheck` (0 affected vulnerabilities), `internal/raft` **81.9%**, `internal/kv` **88.9%**, `internal/wal` **83.3%**, `internal/snapshot` **83.0%**, `internal/metrics` **100.0%**.
+- **Verified Coverage & Quality Gates:** `golangci-lint` (0 issues), `go vet` clean, `govulncheck` (0 affected vulnerabilities), `internal/raft` **82.6%**, `internal/kv` **89.7%**, `internal/wal` **83.3%**, `internal/snapshot` **78.6%**, `internal/config` **80.3%**, `internal/metrics` **100.0%**.
 
 ---
 
 ## Known Limitations
 
 - **Single Raft group (no sharding):** Writes scale up to a single consensus group's leader capacity rather than partitioning ranges across multiple Raft groups (Multi-Raft).
-- **In-memory state machine:** `kv.Store` keeps all active keys and client dedup entries in RAM, bounded by available host memory (WAL + snapshots provide durability, not larger-than-RAM storage).
-- **Point reads only:** Exposes `Put`, `Get`, `Delete`, and `CompareAndSwap`; range scans (`Scan`) and multi-key transactions are not implemented.
-- **Same-machine benchmarks:** All benchmark figures were measured on loopback TCP on one host (WSL2 `/tmp`), which understates WAN/cross-AZ network RTT and enterprise hardware NVMe `fsync` latency.
+- **In-memory state machine:** `kv.Store` keeps all active keys and client dedup entries in RAM, bounded by available host memory (WAL + snapshots provide durability, not larger-than-RAM disk storage).
+- **Point operations only:** Exposes `Put`, `Get`, `Delete`, and `CompareAndSwap`; range scans (`Scan`) and multi-key transactions are not implemented.
+- **No leader leases or follower reads:** Linearizable reads always execute via leader `ReadIndex` heartbeats rather than clock-bounded leader leases or follower reads.
+- **Non-resumable snapshot transfers:** An interrupted `InstallSnapshot` transfer restarts from chunk offset 0 after a `snapshot_progress_timeout` stall rather than resuming mid-stream.
+- **Synchronous periodic snapshot encode on `applyWorker`:** Background disk `SaveSnapshot` no longer blocks the Raft consensus loop, though `applyWorker` still blocks subsequent state-machine applies while encoding & awaiting periodic snapshots.
+- **Same-machine benchmarks:** All benchmark figures were measured on loopback TCP on one host (WSL2 `/tmp` and `/var/tmp`), which understates WAN/cross-AZ network RTT and dedicated hardware NVMe `fsync` behavior.
 
 ## Future Work
 
 - Multi-Raft range partitioning with a placement coordinator shard
-- B-tree / LSM backing store with `Scan(start, end)` range queries
-- Lease-based follower reads using hardware clock-bound guarantees
+- Disk-backed B-tree / LSM storage engine with ordered `Scan(start, end)` range queries and multi-key transactions
+- Lease-based reads / follower reads using bounded clock uncertainty
+- Resumable chunked `InstallSnapshot` offsets across transient disconnects
 
 ## References
 
