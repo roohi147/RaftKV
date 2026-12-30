@@ -393,12 +393,27 @@ func (e *LSMEngine) rotateMemtableLocked() error {
 	newWALNum := e.nextWALNum
 	e.nextWALNum++
 	if err := e.wal.rotate(newWALNum); err != nil {
+		e.nextWALNum--
 		return err
 	}
 	old := e.active
 	e.imms = append(e.imms, old)
 	e.active = newMemtable(newWALNum, newWALNum^uint64(time.Now().UnixNano()))
 	return nil
+}
+
+func (e *LSMEngine) discardCreatedTables(reason string, tables ...*tableRef) {
+	for _, t := range tables {
+		if t == nil || t.reader == nil {
+			continue
+		}
+		if cerr := t.reader.close(); cerr != nil && e.logger != nil {
+			e.logger.Warn(reason, "op", "close", "path", t.reader.path, "err", cerr)
+		}
+		if rerr := os.Remove(t.reader.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && e.logger != nil {
+			e.logger.Warn(reason, "op", "remove", "path", t.reader.path, "err", rerr)
+		}
+	}
 }
 
 func (e *LSMEngine) getRaw(rawKey []byte) ([]byte, bool, error) {
@@ -594,11 +609,9 @@ func (e *LSMEngine) ReplaceAll(userEntries, systemEntries []KVPair) error {
 	newWALNum := e.nextWALNum
 	e.nextWALNum++
 	if err := e.wal.rotate(newWALNum); err != nil {
+		e.nextWALNum--
 		e.mu.Unlock()
-		if len(newVer.levels[1]) > 0 {
-			newVer.levels[1][0].obsolete.Store(true)
-			newVer.levels[1][0].release(e.logger)
-		}
+		e.discardCreatedTables("storage: discard replace sstable after wal rotate error", newVer.levels[1]...)
 		return err
 	}
 
@@ -614,6 +627,7 @@ func (e *LSMEngine) ReplaceAll(userEntries, systemEntries []KVPair) error {
 		Tables:         manifestTables,
 	}); err != nil {
 		e.mu.Unlock()
+		e.discardCreatedTables("storage: discard replace sstable after manifest error", newVer.levels[1]...)
 		return err
 	}
 
@@ -880,14 +894,7 @@ func (e *LSMEngine) flushOldestImmutable() error {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
-		if tr != nil {
-			if cerr := tr.reader.close(); cerr != nil && e.logger != nil {
-				e.logger.Warn("storage: close flushed sstable after Close failed", "err", cerr)
-			}
-			if rerr := os.Remove(tr.reader.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && e.logger != nil {
-				e.logger.Warn("storage: remove flushed sstable after Close failed", "err", rerr)
-			}
-		}
+		e.discardCreatedTables("storage: discard flushed sstable after Close", tr)
 		return nil
 	}
 
@@ -916,6 +923,7 @@ func (e *LSMEngine) flushOldestImmutable() error {
 		Tables:         collectManifestTables(newVer),
 	}); err != nil {
 		e.mu.Unlock()
+		e.discardCreatedTables("storage: discard flushed sstable after manifest error", tr)
 		return err
 	}
 
@@ -998,14 +1006,7 @@ func (e *LSMEngine) compactL0ToL1() error {
 
 		reader, berr := buildSSTable(e.sstDir, fileID, 1, merged[pos:end], e.opts.BloomFPRate)
 		if berr != nil {
-			for _, created := range newL1 {
-				if cerr := created.reader.close(); cerr != nil && e.logger != nil {
-					e.logger.Warn("storage: close partial compaction sstable failed", "err", cerr)
-				}
-				if rerr := os.Remove(created.reader.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && e.logger != nil {
-					e.logger.Warn("storage: remove partial compaction sstable failed", "err", rerr)
-				}
-			}
+			e.discardCreatedTables("storage: discard partial compaction sstable", newL1...)
 			return berr
 		}
 		bytesOut += uint64(max(0, reader.meta.SizeBytes))
@@ -1016,14 +1017,7 @@ func (e *LSMEngine) compactL0ToL1() error {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
-		for _, created := range newL1 {
-			if cerr := created.reader.close(); cerr != nil && e.logger != nil {
-				e.logger.Warn("storage: close compaction sstable after Close failed", "err", cerr)
-			}
-			if rerr := os.Remove(created.reader.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && e.logger != nil {
-				e.logger.Warn("storage: remove compaction sstable after Close failed", "err", rerr)
-			}
-		}
+		e.discardCreatedTables("storage: discard compaction sstable after Close", newL1...)
 		return nil
 	}
 
@@ -1053,6 +1047,7 @@ func (e *LSMEngine) compactL0ToL1() error {
 		Tables:         collectManifestTables(nextVer),
 	}); err != nil {
 		e.mu.Unlock()
+		e.discardCreatedTables("storage: discard compaction sstable after manifest error", newL1...)
 		return err
 	}
 

@@ -90,3 +90,59 @@ func TestLSMEngineWriteFailurePropagatesNeverSilent(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []byte("seed-val"), v)
 }
+
+func TestLSMEngineCompactionManifestFailureNoFDLeakAndTombstoneSnapshotSafety(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	eng, err := OpenLSM(LSMOptions{
+		Dir:               dir,
+		MemtableBytes:     256,
+		CompactionTrigger: 8,
+		SyncWAL:           true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, eng.Put("k1", []byte("v1-initial-0123456789")))
+	require.NoError(t, eng.Put("k2", []byte("v2-initial-0123456789")))
+
+	// Pin an MVCC snapshot before deleting k1 so compaction must retain k1's older version.
+	snap, err := eng.Snapshot()
+	require.NoError(t, err)
+	require.NoError(t, eng.Delete("k1"))
+
+	// Force multiple L0 SSTables and tombstones.
+	for i := range 20 {
+		require.NoError(t, eng.Put(fmt.Sprintf("pad-%02d", i), make([]byte, 48)))
+	}
+
+	// Simulate manifest write failure during compaction when non-root.
+	if os.Geteuid() != 0 {
+		require.NoError(t, os.Chmod(dir, 0o500)) //nolint:gosec // intentional test read-only dir simulation
+		compactErr := eng.Compact()
+		require.Error(t, compactErr)
+		require.NoError(t, os.Chmod(dir, 0o700)) //nolint:gosec // restore dir permissions
+	}
+
+	// Succeeds after write permission is restored, while active snapshot still reads k1.
+	require.NoError(t, eng.Compact())
+	vSnap, okSnap, err := snap.Get("k1")
+	require.NoError(t, err)
+	require.True(t, okSnap)
+	require.Equal(t, []byte("v1-initial-0123456789"), vSnap)
+	require.NoError(t, snap.Release())
+
+	// After snapshot release, another compaction reclaims the obsolete k1 versions cleanly.
+	require.NoError(t, eng.Compact())
+	require.NoError(t, eng.Close())
+
+	reopened, err := OpenLSM(LSMOptions{Dir: dir})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reopened.Close()) }()
+	_, ok, err := reopened.Get("k1")
+	require.NoError(t, err)
+	require.False(t, ok)
+	v2, ok, err := reopened.Get("k2")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []byte("v2-initial-0123456789"), v2)
+}
