@@ -9,7 +9,15 @@ import (
 	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
 	"github.com/roohi147/raftkv/internal/kv"
 	"github.com/roohi147/raftkv/internal/snapshot"
+	"github.com/roohi147/raftkv/internal/storage"
 	"github.com/roohi147/raftkv/internal/transport"
+)
+
+const (
+	defaultScanLimit     = 1000
+	maxScanLimit         = 10000
+	defaultScanMaxBytes  = 4 * 1024 * 1024
+	scanResponseHeadroom = 64 * 1024
 )
 
 type kvServiceServer struct {
@@ -157,6 +165,174 @@ func (s *kvServiceServer) CompareAndSwap(ctx context.Context, req *raftkvv1.Comp
 		return nil, st.Err()
 	}
 	return out, nil
+}
+
+func (s *kvServiceServer) Scan(ctx context.Context, req *raftkvv1.ScanRequest) (*raftkvv1.ScanResponse, error) {
+	items, nextCursor, hasMore, readIdx, err := s.executeScan(
+		ctx,
+		"scan",
+		req.GetStartKey(),
+		req.GetEndKey(),
+		"",
+		req.GetLimit(),
+		req.GetMaxBytes(),
+		req.GetCursor(),
+		req.GetReverse(),
+		req.GetConsistentSnapshot(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &raftkvv1.ScanResponse{
+		Items:      items,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+		ReadIndex:  readIdx,
+	}, nil
+}
+
+func (s *kvServiceServer) ScanPrefix(ctx context.Context, req *raftkvv1.ScanPrefixRequest) (*raftkvv1.ScanPrefixResponse, error) {
+	items, nextCursor, hasMore, readIdx, err := s.executeScan(
+		ctx,
+		"prefix",
+		"",
+		"",
+		req.GetPrefix(),
+		req.GetLimit(),
+		req.GetMaxBytes(),
+		req.GetCursor(),
+		req.GetReverse(),
+		req.GetConsistentSnapshot(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &raftkvv1.ScanPrefixResponse{
+		Items:      items,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+		ReadIndex:  readIdx,
+	}, nil
+}
+
+func (s *kvServiceServer) executeScan(
+	ctx context.Context,
+	opName, startKey, endKey, prefix string,
+	reqLimit, reqMaxBytes uint32,
+	cursor string,
+	reverse, consistent bool,
+) ([]*raftkvv1.KeyValue, string, bool, uint64, error) {
+	if len(startKey) > s.rt.cfg.MaxKeyBytes || len(endKey) > s.rt.cfg.MaxKeyBytes || len(prefix) > s.rt.cfg.MaxKeyBytes {
+		return nil, "", false, 0, status.Errorf(codes.InvalidArgument, "scan bound exceeds max_key_bytes (%d)", s.rt.cfg.MaxKeyBytes)
+	}
+
+	limit := int(reqLimit)
+	if limit == 0 {
+		limit = defaultScanLimit
+	} else if limit > maxScanLimit {
+		return nil, "", false, 0, status.Errorf(codes.InvalidArgument, "limit %d exceeds maximum %d", limit, maxScanLimit)
+	}
+
+	allowedMaxBytes := max(s.rt.cfg.ClientGRPCMaxMessageBytes()-scanResponseHeadroom, 1024)
+	maxBytes := int(reqMaxBytes)
+	if maxBytes == 0 {
+		maxBytes = min(defaultScanMaxBytes, allowedMaxBytes)
+	} else if maxBytes > allowedMaxBytes {
+		return nil, "", false, 0, status.Errorf(codes.InvalidArgument, "max_bytes %d exceeds maximum %d", maxBytes, allowedMaxBytes)
+	}
+
+	rangeHash := computeScanRangeHash(opName, startKey, endKey, prefix, reverse, consistent)
+	var tok scanToken
+	if cursor != "" {
+		var err error
+		tok, err = decodeScanToken(cursor)
+		if err != nil || tok.RangeHash != rangeHash || tok.Reverse != reverse || tok.Consistent != consistent {
+			return nil, "", false, 0, status.Error(codes.InvalidArgument, "invalid pagination token")
+		}
+	}
+
+	opCtx, cancel := s.withRequestDeadline(ctx)
+	defer cancel()
+
+	var (
+		scanRes  storage.ScanResult
+		readIdx  uint64
+		snapID   uint64
+		scanErr  error
+		scanOpts = storage.ScanOptions{
+			Start:    startKey,
+			End:      endKey,
+			Prefix:   prefix,
+			Cursor:   tok.LastKey,
+			Limit:    limit,
+			MaxBytes: maxBytes,
+			Reverse:  reverse,
+		}
+	)
+
+	if consistent {
+		var sess *scanSnapSession
+		if cursor == "" {
+			var cerr error
+			sess, cerr = s.rt.createScanSnapshot(opCtx)
+			if cerr != nil {
+				return nil, "", false, 0, cerr
+			}
+			snapID = sess.id
+			readIdx = sess.readIndex
+		} else {
+			var ok bool
+			sess, ok = s.rt.getScanSnapshot(tok.SnapID)
+			if !ok {
+				return nil, "", false, 0, status.Error(codes.FailedPrecondition, "consistent snapshot expired; restart scan")
+			}
+			snapID = sess.id
+			readIdx = sess.readIndex
+		}
+		scanRes, scanErr = storage.ScanSnapshotWithOpts(sess.snap, scanOpts)
+		if scanErr != nil {
+			s.rt.releaseScanSnapshot(snapID)
+			return nil, "", false, 0, status.Errorf(codes.Internal, "scan snapshot failed: %v", scanErr)
+		}
+		if !scanRes.HasMore {
+			s.rt.releaseScanSnapshot(snapID)
+		}
+	} else {
+		var rerr error
+		readIdx, rerr = s.rt.raftNode.ReadIndex(opCtx)
+		if rerr != nil {
+			return nil, "", false, 0, s.rt.mapRaftError(opCtx, rerr)
+		}
+		if werr := s.rt.waitApplied(opCtx, readIdx); werr != nil {
+			return nil, "", false, 0, werr
+		}
+		scanRes, scanErr = s.rt.store.ScanOpts(scanOpts)
+		if scanErr != nil {
+			return nil, "", false, 0, status.Errorf(codes.Internal, "scan failed: %v", scanErr)
+		}
+	}
+
+	items := make([]*raftkvv1.KeyValue, len(scanRes.Items))
+	for i, kv := range scanRes.Items {
+		items[i] = &raftkvv1.KeyValue{
+			Key:   kv.Key,
+			Value: kv.Value,
+		}
+	}
+
+	var nextCursor string
+	if scanRes.HasMore && scanRes.NextCursor != "" {
+		nextCursor = encodeScanToken(scanToken{
+			Version:    scanTokenVersion,
+			Reverse:    reverse,
+			Consistent: consistent,
+			ReadIndex:  readIdx,
+			SnapID:     snapID,
+			RangeHash:  rangeHash,
+			LastKey:    scanRes.NextCursor,
+		})
+	}
+	return items, nextCursor, scanRes.HasMore, readIdx, nil
 }
 
 func mapApplyErrCode(code kv.ErrCode) error {

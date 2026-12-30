@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,31 @@ type CASResult struct {
 	KeyExists    bool
 	CurrentValue []byte
 	Deduplicated bool
+}
+
+// KVPair represents a key-value entry returned by ordered range or prefix scans.
+type KVPair struct {
+	Key   string
+	Value []byte
+}
+
+// ScanOptions configures a linearizable Scan or ScanPrefix query.
+type ScanOptions struct {
+	StartKey           string
+	EndKey             string
+	Limit              uint32
+	MaxBytes           uint32
+	Cursor             string
+	Reverse            bool
+	ConsistentSnapshot bool
+}
+
+// ScanResult holds a single bounded page of ordered KV pairs plus pagination metadata.
+type ScanResult struct {
+	Items      []KVPair
+	NextCursor string
+	HasMore    bool
+	ReadIndex  uint64
 }
 
 // Client is a thread-safe RaftKV client with leader caching, redirect
@@ -248,6 +274,87 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, bool, error) {
 		return nil
 	})
 	return val, found, err
+}
+
+// Scan returns ordered KV pairs in [opts.StartKey, opts.EndKey) via Leader ReadIndex.
+func (c *Client) Scan(ctx context.Context, opts ScanOptions) (ScanResult, error) {
+	var out ScanResult
+	err := c.withRetry(ctx, func(callCtx context.Context, kvClient raftkvv1.KVServiceClient) error {
+		resp, callErr := kvClient.Scan(callCtx, &raftkvv1.ScanRequest{
+			StartKey:           opts.StartKey,
+			EndKey:             opts.EndKey,
+			Limit:              opts.Limit,
+			MaxBytes:           opts.MaxBytes,
+			Cursor:             opts.Cursor,
+			Reverse:            opts.Reverse,
+			ConsistentSnapshot: opts.ConsistentSnapshot,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		items := make([]KVPair, len(resp.GetItems()))
+		for i, kv := range resp.GetItems() {
+			items[i] = KVPair{Key: kv.GetKey(), Value: kv.GetValue()}
+		}
+		out = ScanResult{
+			Items:      items,
+			NextCursor: resp.GetNextCursor(),
+			HasMore:    resp.GetHasMore(),
+			ReadIndex:  resp.GetReadIndex(),
+		}
+		return nil
+	})
+	return out, err
+}
+
+// ScanPrefix returns ordered KV pairs starting with prefix via Leader ReadIndex.
+func (c *Client) ScanPrefix(ctx context.Context, prefix string, opts ScanOptions) (ScanResult, error) {
+	var out ScanResult
+	err := c.withRetry(ctx, func(callCtx context.Context, kvClient raftkvv1.KVServiceClient) error {
+		resp, callErr := kvClient.ScanPrefix(callCtx, &raftkvv1.ScanPrefixRequest{
+			Prefix:             prefix,
+			Limit:              opts.Limit,
+			MaxBytes:           opts.MaxBytes,
+			Cursor:             opts.Cursor,
+			Reverse:            opts.Reverse,
+			ConsistentSnapshot: opts.ConsistentSnapshot,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		items := make([]KVPair, len(resp.GetItems()))
+		for i, kv := range resp.GetItems() {
+			items[i] = KVPair{Key: kv.GetKey(), Value: kv.GetValue()}
+		}
+		out = ScanResult{
+			Items:      items,
+			NextCursor: resp.GetNextCursor(),
+			HasMore:    resp.GetHasMore(),
+			ReadIndex:  resp.GetReadIndex(),
+		}
+		return nil
+	})
+	return out, err
+}
+
+// ScanAll streams all pages matching opts until complete or fn returns an error.
+func (c *Client) ScanAll(ctx context.Context, opts ScanOptions, fn func(KVPair) error) error {
+	curOpts := opts
+	for {
+		res, err := c.Scan(ctx, curOpts)
+		if err != nil {
+			return err
+		}
+		for _, item := range res.Items {
+			if ferr := fn(item); ferr != nil {
+				return ferr
+			}
+		}
+		if !res.HasMore {
+			return nil
+		}
+		curOpts.Cursor = res.NextCursor
+	}
 }
 
 // Delete removes key with automatic leader routing and idempotent retries.
@@ -731,7 +838,12 @@ func isRetryableRPCError(err error) bool {
 		return true
 	}
 	switch st.Code() {
-	case codes.Unavailable, codes.FailedPrecondition, codes.DeadlineExceeded:
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	case codes.FailedPrecondition:
+		if strings.Contains(st.Message(), "consistent snapshot") {
+			return false
+		}
 		return true
 	default:
 		return false

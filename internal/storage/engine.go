@@ -103,7 +103,7 @@ type Iterator interface {
 
 // StorageSnapshot represents a consistent, immutable point-in-time view of the
 // engine state. Backing resources remain pinned until Release is called.
-type StorageSnapshot interface {
+type StorageSnapshot interface { //nolint:revive // matches RaftKV 2.0 spec type name StorageSnapshot
 	Get(key string) ([]byte, bool, error)
 	GetSystem(key string) ([]byte, bool, error)
 	Scan(start, end string, limit int) ([]KVPair, error)

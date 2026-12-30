@@ -155,9 +155,9 @@ func (t *cowTree) insertNonFull(n *cowNode, key string, val []byte) bool {
 	return t.insertNonFull(child, key, val)
 }
 
-func (t *cowTree) delete(key string) bool {
+func (t *cowTree) delete(key string) {
 	if t.root == nil {
-		return false
+		return
 	}
 	t.root = t.ensureMutable(t.root)
 	removed := t.deleteFrom(t.root, key)
@@ -171,7 +171,6 @@ func (t *cowTree) delete(key string) bool {
 			}
 		}
 	}
-	return removed
 }
 
 func (t *cowTree) deleteFrom(n *cowNode, key string) bool {
@@ -534,13 +533,15 @@ func (m *MemoryEngine) Scan(start, end string, limit int) ([]KVPair, error) {
 }
 
 // ScanOpts executes an ordered range, prefix, reverse, or paginated scan.
-func (m *MemoryEngine) ScanOpts(opts ScanOptions) (ScanResult, error) {
+func (m *MemoryEngine) ScanOpts(opts ScanOptions) (res ScanResult, retErr error) {
 	snap, err := m.Snapshot()
 	if err != nil {
 		return ScanResult{}, err
 	}
-	defer func() { _ = snap.Release() }()
-	return scanSnapshotWithOpts(snap, opts)
+	defer func() {
+		retErr = errors.Join(retErr, snap.Release())
+	}()
+	return ScanSnapshotWithOpts(snap, opts)
 }
 
 // ApplyBatch executes all WriteOps atomically under a single engine lock.
@@ -581,18 +582,21 @@ func (m *MemoryEngine) GetSystem(key string) ([]byte, bool, error) {
 }
 
 // ScanSystem returns all system-namespace pairs matching prefix in sorted order.
-func (m *MemoryEngine) ScanSystem(prefix string) ([]KVPair, error) {
+func (m *MemoryEngine) ScanSystem(prefix string) (out []KVPair, retErr error) {
 	snap, err := m.Snapshot()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = snap.Release() }()
+	defer func() {
+		retErr = errors.Join(retErr, snap.Release())
+	}()
 	it, err := snap.NewSystemIterator(prefix)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = it.Close() }()
-	var out []KVPair
+	defer func() {
+		retErr = errors.Join(retErr, it.Close())
+	}()
 	for it.Next() {
 		out = append(out, KVPair{Key: it.Key(), Value: it.Value()})
 	}
@@ -692,7 +696,7 @@ func (s *memorySnapshot) GetSystem(key string) ([]byte, bool, error) {
 }
 
 func (s *memorySnapshot) Scan(start, end string, limit int) ([]KVPair, error) {
-	res, err := scanSnapshotWithOpts(s, ScanOptions{Start: start, End: end, Limit: limit})
+	res, err := ScanSnapshotWithOpts(s, ScanOptions{Start: start, End: end, Limit: limit})
 	if err != nil {
 		return nil, err
 	}
@@ -726,7 +730,8 @@ func (s *memorySnapshot) Release() error {
 	return nil
 }
 
-func scanSnapshotWithOpts(snap StorageSnapshot, opts ScanOptions) (ScanResult, error) {
+// ScanSnapshotWithOpts iterates snap in bounded deterministic order without loading the entire dataset.
+func ScanSnapshotWithOpts(snap StorageSnapshot, opts ScanOptions) (out ScanResult, retErr error) {
 	start, end, valid := NormalizeScanRange(opts)
 	if !valid {
 		return ScanResult{}, nil
@@ -735,9 +740,10 @@ func scanSnapshotWithOpts(snap StorageSnapshot, opts ScanOptions) (ScanResult, e
 	if err != nil {
 		return ScanResult{}, err
 	}
-	defer func() { _ = it.Close() }()
+	defer func() {
+		retErr = errors.Join(retErr, it.Close())
+	}()
 
-	var out ScanResult
 	totalBytes := 0
 	for it.Next() {
 		if opts.Limit > 0 && len(out.Items) >= opts.Limit {

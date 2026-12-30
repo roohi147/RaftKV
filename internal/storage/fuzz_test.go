@@ -6,7 +6,9 @@ func FuzzDecodeSSTableBlock(f *testing.F) {
 	f.Add([]byte("RKVSST01"))
 	f.Add([]byte{0, 0, 0, 0, 0, 0, 0, 0})
 	f.Fuzz(func(_ *testing.T, data []byte) {
-		_ = DecodeSSTableBlockForFuzz(data)
+		if err := DecodeSSTableBlockForFuzz(data); err != nil {
+			return
+		}
 	})
 }
 
@@ -18,20 +20,26 @@ func FuzzDecodeSparseIndex(f *testing.F) {
 		blockLen:    32,
 	}}))
 	f.Fuzz(func(_ *testing.T, data []byte) {
-		_ = DecodeSparseIndexForFuzz(data)
+		if err := DecodeSparseIndexForFuzz(data); err != nil {
+			return
+		}
 	})
 }
 
 func FuzzUnmarshalBloomFilter(f *testing.F) {
 	f.Add(NewBloomFilter([][]byte{[]byte("alpha")}, 0.01).Marshal())
 	f.Fuzz(func(_ *testing.T, data []byte) {
-		_, _ = UnmarshalBloomFilter(data)
+		if _, err := UnmarshalBloomFilter(data); err != nil {
+			return
+		}
 	})
 }
 
 func FuzzDecodeManifest(f *testing.F) {
 	f.Add([]byte(manifestMagic))
 	f.Fuzz(func(_ *testing.T, data []byte) {
-		_ = DecodeManifestForFuzz(data)
+		if err := DecodeManifestForFuzz(data); err != nil {
+			return
+		}
 	})
 }

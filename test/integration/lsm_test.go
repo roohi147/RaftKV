@@ -85,7 +85,7 @@ func TestLSMEngineClusterRestartCompactionAndBackupRestore(t *testing.T) {
 		for _, id := range ids {
 			if nodes[id] != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = nodes[id].Stop(ctx)
+				require.NoError(t, nodes[id].Stop(ctx))
 				cancel()
 			}
 		}

@@ -159,7 +159,9 @@ func OpenLSM(opts LSMOptions) (*LSMEngine, error) {
 	var cleanupReaders []*tableRef
 	closeCleanup := func() {
 		for _, tr := range cleanupReaders {
-			_ = tr.reader.close()
+			if cerr := tr.reader.close(); cerr != nil {
+				opts.Logger.Warn("storage: close sstable during open cleanup failed", "err", cerr)
+			}
 		}
 	}
 
@@ -371,7 +373,7 @@ func (e *LSMEngine) ApplyBatch(ops []WriteOp) error {
 
 	e.mu.Lock()
 	e.publishedSeq = batchEndSeq
-	_, approxBytes, _ := e.active.stats()
+	approxBytes, _ := e.active.stats()
 	shouldRotate := approxBytes >= e.opts.MemtableBytes
 	if shouldRotate {
 		if err := e.rotateMemtableLocked(); err != nil {
@@ -385,7 +387,7 @@ func (e *LSMEngine) ApplyBatch(ops []WriteOp) error {
 }
 
 func (e *LSMEngine) rotateMemtableLocked() error {
-	if _, approxBytes, _ := e.active.stats(); approxBytes == 0 {
+	if approxBytes, _ := e.active.stats(); approxBytes == 0 {
 		return nil
 	}
 	newWALNum := e.nextWALNum
@@ -487,28 +489,33 @@ func (e *LSMEngine) Scan(start, end string, limit int) ([]KVPair, error) {
 }
 
 // ScanOpts executes an ordered range, prefix, reverse, or paginated scan.
-func (e *LSMEngine) ScanOpts(opts ScanOptions) (ScanResult, error) {
+func (e *LSMEngine) ScanOpts(opts ScanOptions) (res ScanResult, retErr error) {
 	snap, err := e.Snapshot()
 	if err != nil {
 		return ScanResult{}, err
 	}
-	defer func() { _ = snap.Release() }()
-	return scanSnapshotWithOpts(snap, opts)
+	defer func() {
+		retErr = errors.Join(retErr, snap.Release())
+	}()
+	return ScanSnapshotWithOpts(snap, opts)
 }
 
 // ScanSystem returns all system entries whose key starts with prefix.
-func (e *LSMEngine) ScanSystem(prefix string) ([]KVPair, error) {
+func (e *LSMEngine) ScanSystem(prefix string) (out []KVPair, retErr error) {
 	snap, err := e.Snapshot()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = snap.Release() }()
+	defer func() {
+		retErr = errors.Join(retErr, snap.Release())
+	}()
 	it, err := snap.NewSystemIterator(prefix)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = it.Close() }()
-	var out []KVPair
+	defer func() {
+		retErr = errors.Join(retErr, it.Close())
+	}()
 	for it.Next() {
 		out = append(out, KVPair{Key: it.Key(), Value: it.Value()})
 	}
@@ -645,7 +652,7 @@ func (e *LSMEngine) Snapshot() (StorageSnapshot, error) {
 	}
 	// Seal active memtable if non-empty so concurrent writes use a fresh memtable
 	// and snapshot readers iterate strictly immutable data without locks.
-	if _, approxBytes, _ := e.active.stats(); approxBytes > 0 {
+	if approxBytes, _ := e.active.stats(); approxBytes > 0 {
 		if err := e.rotateMemtableLocked(); err != nil {
 			return nil, err
 		}
@@ -677,7 +684,7 @@ func (e *LSMEngine) Compact() error {
 		e.writeMu.Unlock()
 		return ErrClosed
 	}
-	if _, approxBytes, _ := e.active.stats(); approxBytes > 0 {
+	if approxBytes, _ := e.active.stats(); approxBytes > 0 {
 		if err := e.rotateMemtableLocked(); err != nil {
 			e.mu.Unlock()
 			e.writeMu.Unlock()
@@ -706,7 +713,7 @@ func (e *LSMEngine) Stats() EngineStats {
 	e.mu.Lock()
 	var memBytes int64
 	if e.active != nil {
-		_, memBytes, _ = e.active.stats()
+		memBytes, _ = e.active.stats()
 	}
 	immCount := len(e.imms)
 	ver := e.version
@@ -774,7 +781,9 @@ func (e *LSMEngine) Close() error {
 	if ver != nil {
 		for lvl := range ver.levels {
 			for _, tr := range ver.levels[lvl] {
-				_ = tr.reader.close()
+				if cerr := tr.reader.close(); cerr != nil && e.logger != nil {
+					e.logger.Warn("storage: close sstable failed during engine Close", "err", cerr)
+				}
 			}
 		}
 		ver.release(e.logger)
@@ -872,8 +881,12 @@ func (e *LSMEngine) flushOldestImmutable() error {
 	if e.closed {
 		e.mu.Unlock()
 		if tr != nil {
-			_ = tr.reader.close()
-			_ = os.Remove(tr.reader.path)
+			if cerr := tr.reader.close(); cerr != nil && e.logger != nil {
+				e.logger.Warn("storage: close flushed sstable after Close failed", "err", cerr)
+			}
+			if rerr := os.Remove(tr.reader.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && e.logger != nil {
+				e.logger.Warn("storage: remove flushed sstable after Close failed", "err", rerr)
+			}
 		}
 		return nil
 	}
@@ -886,7 +899,7 @@ func (e *LSMEngine) flushOldestImmutable() error {
 	}
 	newVer.levels[1] = append(newVer.levels[1], oldVer.levels[1]...)
 
-	_, _, immMaxSeq := imm.stats()
+	_, immMaxSeq := imm.stats()
 	newLastFlushed := max(e.lastFlushedSeq, immMaxSeq)
 
 	// Oldest remaining WAL is either next immutable memtable's WAL or current active WAL.
@@ -986,8 +999,12 @@ func (e *LSMEngine) compactL0ToL1() error {
 		reader, berr := buildSSTable(e.sstDir, fileID, 1, merged[pos:end], e.opts.BloomFPRate)
 		if berr != nil {
 			for _, created := range newL1 {
-				_ = created.reader.close()
-				_ = os.Remove(created.reader.path)
+				if cerr := created.reader.close(); cerr != nil && e.logger != nil {
+					e.logger.Warn("storage: close partial compaction sstable failed", "err", cerr)
+				}
+				if rerr := os.Remove(created.reader.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && e.logger != nil {
+					e.logger.Warn("storage: remove partial compaction sstable failed", "err", rerr)
+				}
 			}
 			return berr
 		}
@@ -1000,8 +1017,12 @@ func (e *LSMEngine) compactL0ToL1() error {
 	if e.closed {
 		e.mu.Unlock()
 		for _, created := range newL1 {
-			_ = created.reader.close()
-			_ = os.Remove(created.reader.path)
+			if cerr := created.reader.close(); cerr != nil && e.logger != nil {
+				e.logger.Warn("storage: close compaction sstable after Close failed", "err", cerr)
+			}
+			if rerr := os.Remove(created.reader.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && e.logger != nil {
+				e.logger.Warn("storage: remove compaction sstable after Close failed", "err", rerr)
+			}
 		}
 		return nil
 	}
@@ -1087,23 +1108,29 @@ func cleanOrphanSSTFiles(sstDir string, keep map[uint64]struct{}, logger *slog.L
 		}
 		name := entry.Name()
 		if strings.HasSuffix(name, ".tmp") {
-			_ = os.Remove(filepath.Join(sstDir, name))
+			if remErr := os.Remove(filepath.Join(sstDir, name)); remErr != nil && !errors.Is(remErr, os.ErrNotExist) && logger != nil {
+				logger.Warn("storage: remove orphan tmp sstable failed", "file", name, "err", remErr)
+			}
 			continue
 		}
 		var id uint64
 		if n, perr := fmt.Sscanf(name, "sst-%d.sst", &id); perr == nil && n == 1 {
 			if _, ok := keep[id]; !ok {
 				logger.Warn("storage: removing orphaned unmanifested sstable", "file", name)
-				_ = os.Remove(filepath.Join(sstDir, name))
+				if remErr := os.Remove(filepath.Join(sstDir, name)); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+					logger.Warn("storage: remove orphan unmanifested sstable failed", "file", name, "err", remErr)
+				}
 			}
 		}
 	}
 }
 
-func mergeEntriesForCompaction(sources []internalSourceIter, minSnapSeq uint64) ([]internalEntry, error) {
+func mergeEntriesForCompaction(sources []internalSourceIter, minSnapSeq uint64) (out []internalEntry, retErr error) {
 	defer func() {
 		for _, s := range sources {
-			_ = s.Close()
+			if cerr := s.Close(); cerr != nil {
+				retErr = errors.Join(retErr, cerr)
+			}
 		}
 	}()
 
@@ -1117,7 +1144,6 @@ func mergeEntriesForCompaction(sources []internalSourceIter, minSnapSeq uint64) 
 		}
 	}
 
-	var out []internalEntry
 	var curKey []byte
 	keptBelowSnap := false
 
@@ -1203,7 +1229,7 @@ func (s *lsmSnapshot) getRaw(rawKey []byte) ([]byte, bool, error) {
 }
 
 func (s *lsmSnapshot) Scan(start, end string, limit int) ([]KVPair, error) {
-	res, err := scanSnapshotWithOpts(s, ScanOptions{Start: start, End: end, Limit: limit})
+	res, err := ScanSnapshotWithOpts(s, ScanOptions{Start: start, End: end, Limit: limit})
 	if err != nil {
 		return nil, err
 	}

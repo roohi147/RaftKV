@@ -94,6 +94,10 @@ type NodeRuntime struct {
 	recentOrder   []uint64
 	readBarriers  []*readBarrier
 
+	scanSnapMu     sync.Mutex
+	scanSnaps      map[uint64]*scanSnapSession
+	nextScanSnapID uint64
+
 	cachedTerm atomic.Uint64
 	cachedRole atomic.Value // string
 	stopping   atomic.Bool
@@ -177,7 +181,9 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 	}
 	kvStore, err = kv.NewStoreWithEngine(eng)
 	if err != nil {
-		_ = eng.Close()
+		if closeEngErr := eng.Close(); closeEngErr != nil {
+			opts.Logger.Error("server: close engine after store init error", "err", closeEngErr)
+		}
 		cleanupOnErr()
 		return nil, fmt.Errorf("server: init kv store: %w", err)
 	}
@@ -237,6 +243,7 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		startupCommitIdx: max(recState.HardState.CommitIndex, snapIdx),
 		applyWaiters:     make(map[uint64]applyWaiter),
 		recentApplied:    make(map[uint64]applyOutcome),
+		scanSnaps:        make(map[uint64]*scanSnapSession),
 		applyStopCh:      make(chan struct{}),
 	}
 	rt.cachedRole.Store(raft.RoleFollower.String())
@@ -454,6 +461,7 @@ func (rt *NodeRuntime) Stop(ctx context.Context) error {
 	rt.raftNode.Stop()
 	close(rt.applyStopCh)
 	rt.wg.Wait()
+	rt.releaseAllScanSnapshots()
 
 	if err := rt.trans.Stop(); err != nil {
 		errs = append(errs, err)
@@ -470,6 +478,141 @@ func (rt *NodeRuntime) Stop(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+const (
+	scanSnapTTL      = 60 * time.Second
+	maxScanSnapshots = 64
+)
+
+type scanSnapSession struct {
+	id        uint64
+	readIndex uint64
+	snap      storage.StorageSnapshot
+	expiresAt time.Time
+	mu        sync.Mutex
+	released  bool
+}
+
+func (s *scanSnapSession) release() {
+	s.mu.Lock()
+	if s.released {
+		s.mu.Unlock()
+		return
+	}
+	s.released = true
+	snap := s.snap
+	s.mu.Unlock()
+	if snap != nil {
+		if err := snap.Release(); err != nil {
+			return
+		}
+	}
+}
+
+func (rt *NodeRuntime) createScanSnapshot(ctx context.Context) (*scanSnapSession, error) {
+	if rt.stopping.Load() {
+		return nil, status.Error(codes.Unavailable, "server shutting down")
+	}
+	readIdx, err := rt.raftNode.ReadIndex(ctx)
+	if err != nil {
+		return nil, rt.mapRaftError(ctx, err)
+	}
+	if err := rt.waitApplied(ctx, readIdx); err != nil {
+		return nil, err
+	}
+
+	rt.applyExecMu.Lock()
+	engSnap, snapErr := rt.store.Engine().Snapshot()
+	rt.mu.Lock()
+	capturedIdx := max(readIdx, rt.appliedIdx)
+	rt.mu.Unlock()
+	rt.applyExecMu.Unlock()
+	if snapErr != nil {
+		return nil, status.Errorf(codes.Internal, "create scan snapshot: %v", snapErr)
+	}
+
+	now := rt.clk.Now()
+	rt.scanSnapMu.Lock()
+	defer rt.scanSnapMu.Unlock()
+	if rt.scanSnaps == nil {
+		rt.scanSnaps = make(map[uint64]*scanSnapSession)
+	}
+	rt.evictExpiredScanSnapshotsLocked(now)
+	for len(rt.scanSnaps) >= maxScanSnapshots {
+		var oldestID uint64
+		var oldestExp time.Time
+		first := true
+		for id, sess := range rt.scanSnaps {
+			if first || sess.expiresAt.Before(oldestExp) {
+				oldestID = id
+				oldestExp = sess.expiresAt
+				first = false
+			}
+		}
+		if sess, ok := rt.scanSnaps[oldestID]; ok {
+			delete(rt.scanSnaps, oldestID)
+			sess.release()
+		} else {
+			break
+		}
+	}
+	rt.nextScanSnapID++
+	sess := &scanSnapSession{
+		id:        rt.nextScanSnapID,
+		readIndex: capturedIdx,
+		snap:      engSnap,
+		expiresAt: now.Add(scanSnapTTL),
+	}
+	rt.scanSnaps[sess.id] = sess
+	return sess, nil
+}
+
+func (rt *NodeRuntime) getScanSnapshot(id uint64) (*scanSnapSession, bool) {
+	now := rt.clk.Now()
+	rt.scanSnapMu.Lock()
+	defer rt.scanSnapMu.Unlock()
+	rt.evictExpiredScanSnapshotsLocked(now)
+	sess, ok := rt.scanSnaps[id]
+	if !ok {
+		return nil, false
+	}
+	sess.expiresAt = now.Add(scanSnapTTL)
+	return sess, true
+}
+
+func (rt *NodeRuntime) releaseScanSnapshot(id uint64) {
+	rt.scanSnapMu.Lock()
+	sess, ok := rt.scanSnaps[id]
+	if ok {
+		delete(rt.scanSnaps, id)
+	}
+	rt.scanSnapMu.Unlock()
+	if ok {
+		sess.release()
+	}
+}
+
+func (rt *NodeRuntime) evictExpiredScanSnapshotsLocked(now time.Time) {
+	for id, sess := range rt.scanSnaps {
+		if now.After(sess.expiresAt) {
+			delete(rt.scanSnaps, id)
+			sess.release()
+		}
+	}
+}
+
+func (rt *NodeRuntime) releaseAllScanSnapshots() {
+	rt.scanSnapMu.Lock()
+	all := make([]*scanSnapSession, 0, len(rt.scanSnaps))
+	for id, sess := range rt.scanSnaps {
+		delete(rt.scanSnaps, id)
+		all = append(all, sess)
+	}
+	rt.scanSnapMu.Unlock()
+	for _, sess := range all {
+		sess.release()
+	}
 }
 
 // Metrics returns the node's Prometheus metrics registry.
@@ -693,10 +836,11 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 	// finish updating under mu, preventing any gap between store mutation and appliedIdx.
 	rt.applyExecMu.Lock()
 	persistedIdx, _ := rt.store.PersistedApplied()
-	if msg.CommandIndex <= persistedIdx {
+	switch {
+	case msg.CommandIndex <= persistedIdx:
 		// Engine already persisted this Raft index (and its dedup update) prior to crash.
 		res = kv.ApplyResult{ErrCode: kv.ErrCodeOK}
-	} else if msg.CommandKind == wal.EntryNormal && len(msg.Command) > 0 {
+	case msg.CommandKind == wal.EntryNormal && len(msg.Command) > 0:
 		cmd, err := kv.DecodeCommand(msg.Command)
 		if err != nil {
 			rt.logger.Error("server: decode committed command failed", "index", msg.CommandIndex, "err", err)
@@ -704,7 +848,7 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 		} else {
 			res, applyErr = rt.store.ApplyAt(msg.CommandIndex, msg.CommandTerm, cmd)
 		}
-	} else if msg.CommandKind == wal.EntryConfigChange {
+	case msg.CommandKind == wal.EntryConfigChange:
 		var updatedMembers []snapshot.Member
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		if st, stErr := rt.raftNode.Status(ctx); stErr == nil {
@@ -712,7 +856,7 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 		}
 		cancel()
 		applyErr = rt.store.RecordApplied(msg.CommandIndex, msg.CommandTerm, updatedMembers)
-	} else {
+	default:
 		applyErr = rt.store.RecordApplied(msg.CommandIndex, msg.CommandTerm, nil)
 	}
 

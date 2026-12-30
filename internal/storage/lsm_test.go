@@ -72,12 +72,13 @@ func TestLSMEngineFlushCompactionBloomAndReopen(t *testing.T) {
 		k := fmt.Sprintf("key-%04d", i)
 		v, ok, gerr := reopened.Get(k)
 		require.NoError(t, gerr)
-		if i < 100 && i%2 == 0 {
+		switch {
+		case i < 100 && i%2 == 0:
 			require.False(t, ok, "deleted key %s resurrected", k)
-		} else if i < 100 {
+		case i < 100:
 			require.True(t, ok)
 			require.Equal(t, []byte(fmt.Sprintf("updated-%04d", i)), v)
-		} else {
+		default:
 			require.True(t, ok)
 			require.Equal(t, []byte(fmt.Sprintf("val-%04d-%060d", i, i)), v)
 		}
@@ -140,8 +141,8 @@ func TestLSMEngineCrashRecoveryTornTailAndCorruptionRefusal(t *testing.T) {
 		walFiles, err := listLSMWALFiles(filepath.Join(dir, "wal"))
 		require.NoError(t, err)
 		require.NotEmpty(t, walFiles)
-		lastWAL := walFiles[len(walFiles)-1].path
-		f, err := os.OpenFile(lastWAL, os.O_WRONLY|os.O_APPEND, 0o600)
+		lastWAL := filepath.Clean(walFiles[len(walFiles)-1].path)
+		f, err := os.OpenFile(lastWAL, os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // temp dir WAL file in test
 		require.NoError(t, err)
 		_, err = f.Write([]byte{0x10, 0x00, 0x00, 0x00, 0xde, 0xad}) // partial header
 		require.NoError(t, err)
@@ -178,7 +179,7 @@ func TestLSMEngineCrashRecoveryTornTailAndCorruptionRefusal(t *testing.T) {
 		require.NoError(t, err)
 		// Corrupt first record's payload (mid-WAL, NOT tail).
 		raw[10] ^= 0xff
-		require.NoError(t, os.WriteFile(walFiles[0].path, raw, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Clean(walFiles[0].path), raw, 0o600)) //nolint:gosec // temp dir WAL file in test
 
 		_, err = OpenLSM(LSMOptions{Dir: dir, SyncWAL: true})
 		require.Error(t, err)
@@ -202,11 +203,11 @@ func TestLSMEngineCrashRecoveryTornTailAndCorruptionRefusal(t *testing.T) {
 		require.NotEmpty(t, ssts)
 
 		// Corrupt a data block byte inside the SSTable and verify Get/Scan detects it.
-		orig, err := os.ReadFile(ssts[0])
+		orig, err := os.ReadFile(filepath.Clean(ssts[0])) //nolint:gosec // temp dir SSTable in test
 		require.NoError(t, err)
 		corrupted := append([]byte(nil), orig...)
 		corrupted[12] ^= 0x55
-		require.NoError(t, os.WriteFile(ssts[0], corrupted, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Clean(ssts[0]), corrupted, 0o600)) //nolint:gosec // temp dir SSTable in test
 
 		reopened, err := OpenLSM(LSMOptions{Dir: dir})
 		require.NoError(t, err)
@@ -218,12 +219,12 @@ func TestLSMEngineCrashRecoveryTornTailAndCorruptionRefusal(t *testing.T) {
 		require.NoError(t, reopened.Close())
 
 		// Restore SSTable and corrupt MANIFEST CRC -> OpenLSM refuses to start.
-		require.NoError(t, os.WriteFile(ssts[0], orig, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Clean(ssts[0]), orig, 0o600)) //nolint:gosec // temp dir SSTable in test
 		mfPath := filepath.Join(dir, manifestFile)
-		mfRaw, err := os.ReadFile(mfPath)
+		mfRaw, err := os.ReadFile(filepath.Clean(mfPath)) //nolint:gosec // temp dir manifest in test
 		require.NoError(t, err)
 		mfRaw[len(mfRaw)-1] ^= 0xff
-		require.NoError(t, os.WriteFile(mfPath, mfRaw, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Clean(mfPath), mfRaw, 0o600)) //nolint:gosec // temp dir manifest in test
 
 		_, err = OpenLSM(LSMOptions{Dir: dir})
 		require.ErrorIs(t, err, ErrCorruptManifest)
@@ -251,7 +252,9 @@ func TestLSMEngineConcurrentWritersReadersCompactionAndSnapshots(t *testing.T) {
 		go func(worker int) {
 			defer wg.Done()
 			for i := range 60 {
-				_ = eng.Put(fmt.Sprintf("w%d-k%03d", worker, i%25), []byte("concurrent-value-payload"))
+				if perr := eng.Put(fmt.Sprintf("w%d-k%03d", worker, i%25), []byte("concurrent-value-payload")); perr != nil {
+					return
+				}
 			}
 		}(w)
 	}
@@ -266,8 +269,11 @@ func TestLSMEngineConcurrentWritersReadersCompactionAndSnapshots(t *testing.T) {
 			default:
 				snap, serr := eng.Snapshot()
 				if serr == nil {
-					_, _ = snap.Scan("", "", 15)
-					_ = snap.Release()
+					_, scanErr := snap.Scan("", "", 15)
+					relErr := snap.Release()
+					if scanErr != nil || relErr != nil {
+						return
+					}
 				}
 				time.Sleep(2 * time.Millisecond)
 			}

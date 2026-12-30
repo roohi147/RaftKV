@@ -123,10 +123,10 @@ func (m *memtable) get(rawKey []byte, readSeq uint64) (internalEntry, bool) {
 	return internalEntry{}, false
 }
 
-func (m *memtable) stats() (count int, bytesApprox int64, maxSeq uint64) {
+func (m *memtable) stats() (bytesApprox int64, maxSeq uint64) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.count, m.approxBytes, m.maxSeq
+	return m.approxBytes, m.maxSeq
 }
 
 // snapshotEntries returns all entries matching bounds [startRaw, endRaw) in

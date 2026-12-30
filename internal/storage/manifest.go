@@ -26,7 +26,7 @@ type manifestState struct {
 	Tables         []sstableMeta
 }
 
-func saveManifest(dir string, st manifestState) error {
+func saveManifest(dir string, st manifestState) (retErr error) {
 	var buf bytes.Buffer
 	buf.WriteString(manifestMagic)
 
@@ -70,8 +70,7 @@ func saveManifest(dir string, st manifestState) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = f.Close()
-			_ = os.Remove(tmpPath)
+			retErr = errors.Join(retErr, f.Close(), os.Remove(tmpPath))
 		}
 	}()
 

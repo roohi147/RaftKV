@@ -53,7 +53,7 @@ type sstableReader struct {
 	mu     sync.Mutex
 }
 
-func buildSSTable(dir string, id uint64, level int, entries []internalEntry, fpRate float64) (*sstableReader, error) {
+func buildSSTable(dir string, id uint64, level int, entries []internalEntry, fpRate float64) (readerOut *sstableReader, retErr error) {
 	if len(entries) == 0 {
 		return nil, errors.New("storage: cannot build empty sstable")
 	}
@@ -71,8 +71,7 @@ func buildSSTable(dir string, id uint64, level int, entries []internalEntry, fpR
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = f.Close()
-			_ = os.Remove(tmpPath)
+			retErr = errors.Join(retErr, f.Close(), os.Remove(tmpPath))
 		}
 	}()
 
@@ -163,7 +162,7 @@ func buildSSTable(dir string, id uint64, level int, entries []internalEntry, fpR
 	if _, werr := f.Write(footer[:]); werr != nil {
 		return nil, fmt.Errorf("storage: write footer: %w", werr)
 	}
-	totalSize := int64(offset) + sstableFooterSize
+	totalSize := int64(offset) + sstableFooterSize //nolint:gosec // offset bounded by SSTable file size
 
 	if err := f.Sync(); err != nil {
 		return nil, fmt.Errorf("storage: sync tmp sstable: %w", err)
@@ -191,7 +190,7 @@ func buildSSTable(dir string, id uint64, level int, entries []internalEntry, fpR
 	return openSSTable(finalPath, meta)
 }
 
-func openSSTable(path string, meta sstableMeta) (*sstableReader, error) {
+func openSSTable(path string, meta sstableMeta) (readerOut *sstableReader, retErr error) {
 	f, err := os.Open(filepath.Clean(path)) //nolint:gosec // path is an SSTable inside configured engine directory
 	if err != nil {
 		return nil, fmt.Errorf("%w: open %s: %w", ErrCorruptSSTable, filepath.Base(path), err)
@@ -199,7 +198,7 @@ func openSSTable(path string, meta sstableMeta) (*sstableReader, error) {
 	closeOnErr := true
 	defer func() {
 		if closeOnErr {
-			_ = f.Close()
+			retErr = errors.Join(retErr, f.Close())
 		}
 	}()
 
@@ -213,8 +212,8 @@ func openSSTable(path string, meta sstableMeta) (*sstableReader, error) {
 	}
 
 	var footer [sstableFooterSize]byte
-	if _, err := f.ReadAt(footer[:], fileSize-sstableFooterSize); err != nil {
-		return nil, fmt.Errorf("%w: read footer %s: %w", ErrCorruptSSTable, filepath.Base(path), err)
+	if _, rerr := f.ReadAt(footer[:], fileSize-sstableFooterSize); rerr != nil {
+		return nil, fmt.Errorf("%w: read footer %s: %w", ErrCorruptSSTable, filepath.Base(path), rerr)
 	}
 	if string(footer[0:8]) != sstableMagic {
 		return nil, fmt.Errorf("%w: bad magic in %s", ErrCorruptSSTable, filepath.Base(path))
@@ -237,8 +236,8 @@ func openSSTable(path string, meta sstableMeta) (*sstableReader, error) {
 	}
 
 	indexRaw := make([]byte, indexLen)
-	if _, err := f.ReadAt(indexRaw, int64(indexOff)); err != nil { //nolint:gosec // bounded by fileSize
-		return nil, fmt.Errorf("%w: read sparse index %s: %w", ErrCorruptSSTable, filepath.Base(path), err)
+	if _, ierr := f.ReadAt(indexRaw, int64(indexOff)); ierr != nil { //nolint:gosec // bounded by fileSize
+		return nil, fmt.Errorf("%w: read sparse index %s: %w", ErrCorruptSSTable, filepath.Base(path), ierr)
 	}
 	sparse, err := decodeSparseIndex(indexRaw)
 	if err != nil {
@@ -246,8 +245,8 @@ func openSSTable(path string, meta sstableMeta) (*sstableReader, error) {
 	}
 
 	bloomRaw := make([]byte, bloomLen)
-	if _, err := f.ReadAt(bloomRaw, int64(bloomOff)); err != nil { //nolint:gosec // bounded by fileSize
-		return nil, fmt.Errorf("%w: read bloom %s: %w", ErrCorruptSSTable, filepath.Base(path), err)
+	if _, berr := f.ReadAt(bloomRaw, int64(bloomOff)); berr != nil { //nolint:gosec // bounded by fileSize
+		return nil, fmt.Errorf("%w: read bloom %s: %w", ErrCorruptSSTable, filepath.Base(path), berr)
 	}
 	bf, err := UnmarshalBloomFilter(bloomRaw)
 	if err != nil {
@@ -559,7 +558,7 @@ func (it *sstReverseIter) Next() bool {
 
 func (it *sstReverseIter) findNewerInEarlierBlocks(rawKey []byte, best internalEntry) internalEntry {
 	for b := it.blockIdx; b >= 0; b-- {
-		if bytes.Compare(it.r.index[b].lastKey, rawKey) != 0 {
+		if !bytes.Equal(it.r.index[b].lastKey, rawKey) {
 			// Earlier block might still end at rawKey or have entries for rawKey only if lastKey >= rawKey.
 			if bytes.Compare(it.r.index[b].lastKey, rawKey) < 0 {
 				break
@@ -749,12 +748,14 @@ func DecodeSparseIndexForFuzz(raw []byte) error {
 }
 
 // VerifySSTableFile checks the footer, sparse index, bloom filter, and all data blocks of path.
-func VerifySSTableFile(path string) error {
+func VerifySSTableFile(path string) (retErr error) {
 	r, err := openSSTable(path, sstableMeta{})
 	if err != nil {
 		return err
 	}
-	defer func() { _ = r.close() }()
+	defer func() {
+		retErr = errors.Join(retErr, r.close())
+	}()
 	for i := range r.index {
 		if _, berr := r.readBlock(i); berr != nil {
 			return berr

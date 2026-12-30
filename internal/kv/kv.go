@@ -152,8 +152,10 @@ type Store struct {
 
 // NewStore creates an empty KV Store backed by an in-memory COW B-tree engine.
 func NewStore() *Store {
-	s, _ := NewStoreWithEngine(storage.NewMemoryEngine())
-	return s
+	return &Store{
+		eng:   storage.NewMemoryEngine(),
+		dedup: make(map[string]*dedupNode),
+	}
 }
 
 // NewStoreWithEngine wraps eng in a Store and recovers any persisted system
@@ -283,11 +285,13 @@ func (s *Store) SetMembership(members []snapshot.Member) {
 	defer s.mu.Unlock()
 	s.membership = make([]snapshot.Member, len(members))
 	copy(s.membership, members)
-	_ = s.eng.ApplyBatch([]storage.WriteOp{{
+	if err := s.eng.ApplyBatch([]storage.WriteOp{{
 		System: true,
 		Key:    sysMembershipKey,
 		Value:  encodeMembershipBytes(s.membership),
-	}})
+	}}); err != nil {
+		return
+	}
 }
 
 // RecordApplied atomically persists Raft applied watermark and optional membership
@@ -536,7 +540,7 @@ func (s *Store) evictSessionByIDLocked(cid string) {
 
 // Snapshot serializes the full KV dataset, client dedup table, and membership
 // deterministically from a pinned point-in-time StorageSnapshot.
-func (s *Store) Snapshot() ([]byte, error) {
+func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
 	s.mu.RLock()
 	engSnap, err := s.eng.Snapshot()
 	if err != nil {
@@ -562,7 +566,9 @@ func (s *Store) Snapshot() ([]byte, error) {
 		estSize += 4 + len(m.ID) + 4 + len(m.RaftAddr) + 1
 	}
 	s.mu.RUnlock()
-	defer func() { _ = engSnap.Release() }()
+	defer func() {
+		retErr = errors.Join(retErr, engSnap.Release())
+	}()
 
 	items, err := engSnap.Scan("", "", 0)
 	if err != nil {

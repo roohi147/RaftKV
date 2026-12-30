@@ -221,7 +221,7 @@ func TestEngineDifferentialAgainstReferenceMap(t *testing.T) {
 			defer func() { require.NoError(t, eng.Close()) }()
 
 			ref := make(map[string][]byte)
-			rng := rand.New(rand.NewPCG(20261230, 42))
+			rng := rand.New(rand.NewPCG(20261230, 42)) //nolint:gosec // deterministic seeded differential test PRNG
 			var heldSnap StorageSnapshot
 			var heldRef map[string][]byte
 

@@ -104,6 +104,29 @@ func TestCLISingleNodeRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &casJSON))
 	require.Equal(t, true, casJSON["swapped"])
 
+	_, err = runCLI("put", "scan/a", "1")
+	require.NoError(t, err)
+	_, err = runCLI("put", "scan/b", "2")
+	require.NoError(t, err)
+
+	out, err = runCLI("scan-prefix", "scan/", "--limit", "1")
+	require.NoError(t, err)
+	var scanJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &scanJSON))
+	require.Equal(t, true, scanJSON["has_more"])
+	require.NotEmpty(t, scanJSON["next_cursor"])
+
+	cursor, ok := scanJSON["next_cursor"].(string)
+	require.True(t, ok)
+	_, err = runCLI("scan", "scan/a", "scan/z", "--cursor", cursor)
+	require.Error(t, err) // cursor bound to scan-prefix cannot be used for different scan range
+
+	out, err = runCLI("scan-prefix", "scan/", "--limit", "2", "--cursor", cursor)
+	require.NoError(t, err)
+	var scanPage2 map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &scanPage2))
+	require.Equal(t, false, scanPage2["has_more"])
+
 	_, err = runCLI("status")
 	require.NoError(t, err)
 

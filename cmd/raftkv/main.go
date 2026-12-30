@@ -68,6 +68,8 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		newGetCmd(opts, stdout),
 		newDeleteCmd(opts, stdout),
 		newCASCmd(opts, stdout),
+		newScanCmd(opts, stdout),
+		newScanPrefixCmd(opts, stdout),
 		newStatusCmd(opts, stdout),
 		newMembersCmd(opts, stdout),
 		newAddNodeCmd(opts, stdout),
@@ -229,6 +231,114 @@ func newCASCmd(opts *cliOpts, out io.Writer) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&opts.expectAbsent, "expect-absent", false, "require key to be absent before swap")
 	return cmd
+}
+
+func newScanCmd(opts *cliOpts, out io.Writer) *cobra.Command {
+	var (
+		limit      uint32
+		maxBytes   uint32
+		cursor     string
+		reverse    bool
+		consistent bool
+	)
+	cmd := &cobra.Command{
+		Use:   "scan [start-key] [end-key]",
+		Short: "Scan ordered keys in [start-key, end-key)",
+		Args:  cobra.MaximumNArgs(2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var start, end string
+			if len(args) >= 1 {
+				start = args[0]
+			}
+			if len(args) >= 2 {
+				end = args[1]
+			}
+			return opts.withClient(func(ctx context.Context, c *client.Client) error {
+				res, err := c.Scan(ctx, client.ScanOptions{
+					StartKey:           start,
+					EndKey:             end,
+					Limit:              limit,
+					MaxBytes:           maxBytes,
+					Cursor:             cursor,
+					Reverse:            reverse,
+					ConsistentSnapshot: consistent,
+				})
+				if err != nil {
+					return err
+				}
+				return printScanResult(out, opts.jsonOutput, res)
+			})
+		},
+	}
+	cmd.Flags().Uint32Var(&limit, "limit", 0, "maximum keys per page")
+	cmd.Flags().Uint32Var(&maxBytes, "max-bytes", 0, "maximum response payload bytes")
+	cmd.Flags().StringVar(&cursor, "cursor", "", "pagination token from previous page")
+	cmd.Flags().BoolVar(&reverse, "reverse", false, "scan in descending key order")
+	cmd.Flags().BoolVar(&consistent, "consistent", false, "pin point-in-time snapshot across pages")
+	return cmd
+}
+
+func newScanPrefixCmd(opts *cliOpts, out io.Writer) *cobra.Command {
+	var (
+		limit      uint32
+		maxBytes   uint32
+		cursor     string
+		reverse    bool
+		consistent bool
+	)
+	cmd := &cobra.Command{
+		Use:   "scan-prefix <prefix>",
+		Short: "Scan ordered keys sharing a prefix",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			return opts.withClient(func(ctx context.Context, c *client.Client) error {
+				res, err := c.ScanPrefix(ctx, args[0], client.ScanOptions{
+					Limit:              limit,
+					MaxBytes:           maxBytes,
+					Cursor:             cursor,
+					Reverse:            reverse,
+					ConsistentSnapshot: consistent,
+				})
+				if err != nil {
+					return err
+				}
+				return printScanResult(out, opts.jsonOutput, res)
+			})
+		},
+	}
+	cmd.Flags().Uint32Var(&limit, "limit", 0, "maximum keys per page")
+	cmd.Flags().Uint32Var(&maxBytes, "max-bytes", 0, "maximum response payload bytes")
+	cmd.Flags().StringVar(&cursor, "cursor", "", "pagination token from previous page")
+	cmd.Flags().BoolVar(&reverse, "reverse", false, "scan in descending key order")
+	cmd.Flags().BoolVar(&consistent, "consistent", false, "pin point-in-time snapshot across pages")
+	return cmd
+}
+
+func printScanResult(out io.Writer, asJSON bool, res client.ScanResult) error {
+	if asJSON {
+		jsonItems := make([]map[string]any, len(res.Items))
+		for i, kv := range res.Items {
+			jsonItems[i] = map[string]any{
+				"key":   kv.Key,
+				"value": string(kv.Value),
+			}
+		}
+		return writeJSON(out, map[string]any{
+			"items":       jsonItems,
+			"next_cursor": res.NextCursor,
+			"has_more":    res.HasMore,
+			"read_index":  res.ReadIndex,
+		})
+	}
+	var sb strings.Builder
+	for _, kv := range res.Items {
+		fmt.Fprintf(&sb, "%s=%s\n", kv.Key, string(kv.Value))
+	}
+	if res.HasMore {
+		fmt.Fprintf(&sb, "NEXT_CURSOR=%s\n", res.NextCursor)
+	}
+	_, err := fmt.Fprint(out, sb.String())
+	return err
 }
 
 func newStatusCmd(opts *cliOpts, out io.Writer) *cobra.Command {

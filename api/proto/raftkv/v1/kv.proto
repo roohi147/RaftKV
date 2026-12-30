@@ -56,9 +56,49 @@ message CompareAndSwapResponse {
   bool deduplicated = 4;
 }
 
+message KeyValue {
+  string key = 1;
+  bytes value = 2;
+}
+
+message ScanRequest {
+  string start_key = 1;
+  string end_key = 2;
+  uint32 limit = 3;
+  uint32 max_bytes = 4;
+  string cursor = 5;
+  bool reverse = 6;
+  bool consistent_snapshot = 7;
+}
+
+message ScanResponse {
+  repeated KeyValue items = 1;
+  string next_cursor = 2;
+  bool has_more = 3;
+  uint64 read_index = 4;
+}
+
+message ScanPrefixRequest {
+  string prefix = 1;
+  uint32 limit = 2;
+  uint32 max_bytes = 3;
+  string cursor = 4;
+  bool reverse = 5;
+  bool consistent_snapshot = 6;
+}
+
+message ScanPrefixResponse {
+  repeated KeyValue items = 1;
+  string next_cursor = 2;
+  bool has_more = 3;
+  uint64 read_index = 4;
+}
+
 service KVService {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
   rpc CompareAndSwap(CompareAndSwapRequest) returns (CompareAndSwapResponse);
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  rpc ScanPrefix(ScanPrefixRequest) returns (ScanPrefixResponse);
 }
