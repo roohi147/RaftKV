@@ -5,17 +5,25 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+
+	"github.com/roohi147/raftkv/internal/security"
 )
 
 // AuthFunc validates an incoming RPC context and returns a gRPC Unauthenticated
 // (or PermissionDenied) error when credentials are missing or invalid.
 type AuthFunc func(ctx context.Context, fullMethod string) error
+
+// ContextAuthFunc validates an incoming RPC context and returns a derived context
+// carrying sanitized caller identity (never raw secret material).
+type ContextAuthFunc func(ctx context.Context, fullMethod string) (context.Context, error)
 
 // MetricsRecorder records per-RPC completion metrics for gRPC client/admin APIs.
 type MetricsRecorder func(method string, code codes.Code, d time.Duration)
@@ -25,11 +33,15 @@ type StateProvider func() (term uint64, role string)
 
 // InterceptorConfig configures gRPC server interceptors.
 type InterceptorConfig struct {
-	Logger        *slog.Logger
-	StateFn       StateProvider
-	AuthFn        AuthFunc
-	MetricsFn     MetricsRecorder
-	SkipAuthPaths map[string]bool
+	Logger             *slog.Logger
+	StateFn            StateProvider
+	AuthFn             AuthFunc
+	ContextAuthFn      ContextAuthFunc
+	RateLimiter        *security.RateLimiter
+	ConcurrencyLimiter *security.ConcurrencyLimiter
+	AuditLogger        *security.AuditLogger
+	MetricsFn          MetricsRecorder
+	SkipAuthPaths      map[string]bool
 }
 
 type requestIDKey struct{}
@@ -75,12 +87,32 @@ func BuildServerOptions(cfg InterceptorConfig, extra ...grpc.ServerOption) []grp
 			logRPC(cfg, reqID, info.FullMethod, code, dur)
 		}()
 
-		if cfg.AuthFn != nil && !cfg.SkipAuthPaths[info.FullMethod] {
-			if authErr := cfg.AuthFn(ctx, info.FullMethod); authErr != nil {
-				return nil, authErr
+		if cfg.ConcurrencyLimiter != nil {
+			if !cfg.ConcurrencyLimiter.TryAcquire() {
+				return nil, status.Error(codes.ResourceExhausted, "server max concurrent requests exceeded")
 			}
+			defer cfg.ConcurrencyLimiter.Release()
 		}
-		return handler(ctx, req)
+
+		ctx, authErr := authenticateRPC(ctx, cfg, reqID, info.FullMethod)
+		if authErr != nil {
+			return nil, authErr
+		}
+		if cfg.RateLimiter != nil && !cfg.RateLimiter.Allow(rateLimitKey(ctx)) {
+			auditRPC(cfg.AuditLogger, ctx, reqID, info.FullMethod, "denied", "rate limit exceeded")
+			return nil, status.Error(codes.ResourceExhausted, "rate limit exceeded")
+		}
+		resp, err = handler(ctx, req)
+		if isAdminMethod(info.FullMethod) {
+			outcome := "allowed"
+			reason := ""
+			if err != nil {
+				outcome = "error"
+				reason = status.Code(err).String()
+			}
+			auditRPC(cfg.AuditLogger, ctx, reqID, info.FullMethod, outcome, reason)
+		}
+		return resp, err
 	}
 
 	stream := func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
@@ -105,13 +137,34 @@ func BuildServerOptions(cfg InterceptorConfig, extra ...grpc.ServerOption) []grp
 			logRPC(cfg, reqID, info.FullMethod, code, dur)
 		}()
 
-		if cfg.AuthFn != nil && !cfg.SkipAuthPaths[info.FullMethod] {
-			if authErr := cfg.AuthFn(ss.Context(), info.FullMethod); authErr != nil {
-				return authErr
+		if cfg.ConcurrencyLimiter != nil {
+			if !cfg.ConcurrencyLimiter.TryAcquire() {
+				return status.Error(codes.ResourceExhausted, "server max concurrent requests exceeded")
 			}
+			defer cfg.ConcurrencyLimiter.Release()
 		}
-		wrapped := &wrappedStream{ServerStream: ss, ctx: context.WithValue(ss.Context(), requestIDKey{}, reqID)}
-		return handler(srv, wrapped)
+
+		authCtx := context.WithValue(ss.Context(), requestIDKey{}, reqID)
+		authCtx, authErr := authenticateRPC(authCtx, cfg, reqID, info.FullMethod)
+		if authErr != nil {
+			return authErr
+		}
+		if cfg.RateLimiter != nil && !cfg.RateLimiter.Allow(rateLimitKey(authCtx)) {
+			auditRPC(cfg.AuditLogger, authCtx, reqID, info.FullMethod, "denied", "rate limit exceeded")
+			return status.Error(codes.ResourceExhausted, "rate limit exceeded")
+		}
+		wrapped := &wrappedStream{ServerStream: ss, ctx: authCtx}
+		err = handler(srv, wrapped)
+		if isAdminMethod(info.FullMethod) {
+			outcome := "allowed"
+			reason := ""
+			if err != nil {
+				outcome = "error"
+				reason = status.Code(err).String()
+			}
+			auditRPC(cfg.AuditLogger, authCtx, reqID, info.FullMethod, outcome, reason)
+		}
+		return err
 	}
 
 	opts := make([]grpc.ServerOption, 0, 2+len(extra))
@@ -151,4 +204,63 @@ func logRPC(cfg InterceptorConfig, reqID, method string, code codes.Code, dur ti
 		return
 	}
 	cfg.Logger.Debug("grpc request completed", attrs...)
+}
+
+func authenticateRPC(ctx context.Context, cfg InterceptorConfig, reqID, fullMethod string) (context.Context, error) {
+	if cfg.SkipAuthPaths[fullMethod] {
+		return ctx, nil
+	}
+	var err error
+	if cfg.ContextAuthFn != nil {
+		ctx, err = cfg.ContextAuthFn(ctx, fullMethod)
+	} else if cfg.AuthFn != nil {
+		err = cfg.AuthFn(ctx, fullMethod)
+	}
+	if err != nil {
+		auditRPC(cfg.AuditLogger, ctx, reqID, fullMethod, "denied", status.Code(err).String())
+		return ctx, err
+	}
+	return ctx, nil
+}
+
+func rateLimitKey(ctx context.Context) string {
+	if id, ok := security.IdentityFromContext(ctx); ok && id.TokenID != "" {
+		return "tok:" + id.TokenID
+	}
+	if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
+		return "peer:" + p.Addr.String()
+	}
+	return "anonymous"
+}
+
+func remoteAddrFromContext(ctx context.Context) string {
+	if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
+		return p.Addr.String()
+	}
+	return ""
+}
+
+func isAdminMethod(fullMethod string) bool {
+	return strings.HasPrefix(fullMethod, "/raftkv.v1.AdminService/")
+}
+
+func auditRPC(al *security.AuditLogger, ctx context.Context, reqID, method, outcome, reason string) {
+	if al == nil {
+		return
+	}
+	actor := "anonymous"
+	var roles []security.Role
+	if id, ok := security.IdentityFromContext(ctx); ok {
+		actor = id.TokenID
+		roles = id.Roles
+	}
+	al.Log(security.AuditEvent{
+		Actor:      actor,
+		Roles:      roles,
+		Action:     method,
+		RequestID:  reqID,
+		RemoteAddr: remoteAddrFromContext(ctx),
+		Outcome:    outcome,
+		Reason:     reason,
+	})
 }

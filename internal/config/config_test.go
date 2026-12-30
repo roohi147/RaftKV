@@ -328,3 +328,82 @@ lsm_sync_wal: false
 		require.Contains(t, lerr.Error(), tc.want)
 	}
 }
+
+func TestConfigSecuritySettings(t *testing.T) {
+	t.Parallel()
+
+	cfgDef, err := Load([]string{"--node-id", "n1", "--insecure-dev"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, DefaultTLSReloadInterval, cfgDef.TLS.ReloadInterval)
+	require.Equal(t, DefaultTLSExpiryWarnWindow, cfgDef.TLS.ExpiryWarnWindow)
+	require.Equal(t, DefaultAuthTokenReloadInterval, cfgDef.Auth.TokenReloadInterval)
+	require.False(t, cfgDef.Auth.ProtectAdminHTTP)
+	require.Zero(t, cfgDef.Auth.RateLimitRPS)
+	require.Zero(t, cfgDef.Auth.RateLimitBurst)
+	require.Zero(t, cfgDef.Auth.MaxConcurrentRequests)
+
+	yamlPath := filepath.Join(t.TempDir(), "sec.yaml")
+	tokPath := filepath.Join(t.TempDir(), "tokens.yaml")
+	require.NoError(t, os.WriteFile(tokPath, []byte("secret\n"), 0o600))
+	require.NoError(t, os.WriteFile(yamlPath, []byte(`
+node_id: n1
+tls:
+  enabled: false
+  reload_interval: 15s
+  expiry_warn_window: 168h
+auth:
+  token_file: `+tokPath+`
+  token_reload_interval: 2s
+  protect_admin_http: true
+  rate_limit_rps: 50
+  rate_limit_burst: 100
+  max_concurrent_requests: 64
+`), 0o600))
+
+	cfgEnv, err := Load(
+		[]string{"--config", yamlPath, "--insecure-dev"},
+		func(k string) string {
+			switch k {
+			case "RAFTKV_AUTH_RATE_LIMIT_RPS":
+				return "125.5"
+			case "RAFTKV_MAX_CONCURRENT_REQUESTS":
+				return "32"
+			default:
+				return ""
+			}
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, cfgEnv.TLS.ReloadInterval)
+	require.Equal(t, 168*time.Hour, cfgEnv.TLS.ExpiryWarnWindow)
+	require.Equal(t, 2*time.Second, cfgEnv.Auth.TokenReloadInterval)
+	require.True(t, cfgEnv.Auth.ProtectAdminHTTP)
+	require.InDelta(t, 125.5, cfgEnv.Auth.RateLimitRPS, 1e-9)
+	require.Equal(t, 100, cfgEnv.Auth.RateLimitBurst)
+	require.Equal(t, 32, cfgEnv.Auth.MaxConcurrentRequests)
+
+	cfgFlag, err := Load(
+		[]string{"--config", yamlPath, "--insecure-dev", "--rate-limit-burst", "20", "--tls-reload-interval", "0s"},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, 20, cfgFlag.Auth.RateLimitBurst)
+	require.Zero(t, cfgFlag.TLS.ReloadInterval)
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--node-id", "n1", "--insecure-dev", "--auth-protect-admin-http"}, "auth.protect_admin_http requires auth.token_file"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--rate-limit-rps", "-1"}, "rate_limit_rps"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--rate-limit-burst", "-1"}, "rate_limit_burst"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--max-concurrent-requests", "-1"}, "max_concurrent_requests"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--tls-reload-interval", "-1s"}, "tls.reload_interval"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--tls-expiry-warn-window", "-1s"}, "tls.expiry_warn_window"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--auth-token-reload-interval", "-1s"}, "auth.token_reload_interval"},
+	} {
+		_, lerr := Load(tc.args, nil)
+		require.Error(t, lerr)
+		require.Contains(t, lerr.Error(), tc.want)
+	}
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/roohi147/raftkv/internal/kv"
 	"github.com/roohi147/raftkv/internal/metrics"
 	"github.com/roohi147/raftkv/internal/raft"
+	"github.com/roohi147/raftkv/internal/security"
 	"github.com/roohi147/raftkv/internal/snapshot"
 	"github.com/roohi147/raftkv/internal/storage"
 	"github.com/roohi147/raftkv/internal/transport"
@@ -34,16 +35,22 @@ const recentAppliedWindow = 4096
 // RuntimeOptions configures a complete RaftKV node runtime (storage, Raft,
 // KV state machine, peer & client gRPC services, and HTTP admin server).
 type RuntimeOptions struct {
-	Config            config.Config
-	ClientAddrs       map[string]string
-	Logger            *slog.Logger
-	Clock             clock.Clock
-	PeerServerCreds   credentials.TransportCredentials
-	PeerDialCreds     credentials.TransportCredentials
-	ClientServerCreds credentials.TransportCredentials
-	AuthFn            AuthFunc
-	Metrics           *metrics.Registry
-	MetricsFn         MetricsRecorder
+	Config             config.Config
+	ClientAddrs        map[string]string
+	Logger             *slog.Logger
+	Clock              clock.Clock
+	PeerServerCreds    credentials.TransportCredentials
+	PeerDialCreds      credentials.TransportCredentials
+	ClientServerCreds  credentials.TransportCredentials
+	AuthFn             AuthFunc
+	ContextAuthFn      ContextAuthFunc
+	TokenStore         *security.TokenStore
+	CertReloader       *security.CertReloader
+	AuditLogger        *security.AuditLogger
+	RateLimiter        *security.RateLimiter
+	ConcurrencyLimiter *security.ConcurrencyLimiter
+	Metrics            *metrics.Registry
+	MetricsFn          MetricsRecorder
 }
 
 type applyOutcome struct {
@@ -77,6 +84,9 @@ type NodeRuntime struct {
 	raftNode         *raft.Node
 	trans            *transport.GRPCTransport
 	adminHTTP        *AdminServer
+	tokenStore       *security.TokenStore
+	certReloader     *security.CertReloader
+	auditLogger      *security.AuditLogger
 	metricsReg       *metrics.Registry
 	applyCh          chan raft.ApplyMsg
 	startupCommitIdx uint64
@@ -108,6 +118,8 @@ type NodeRuntime struct {
 	snapCtx     context.Context
 	snapCancel  context.CancelFunc
 	snapWg      sync.WaitGroup
+	secCtx      context.Context
+	secCancel   context.CancelFunc
 	wg          sync.WaitGroup
 	stopOnce    sync.Once
 	stopErr     error
@@ -153,8 +165,18 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		return nil, fmt.Errorf("server: open wal: %w", err)
 	}
 
-	var kvStore *kv.Store
+	var (
+		kvStore    *kv.Store
+		snapCancel context.CancelFunc
+		secCancel  context.CancelFunc
+	)
 	cleanupOnErr := func() {
+		if secCancel != nil {
+			secCancel()
+		}
+		if snapCancel != nil {
+			snapCancel()
+		}
 		if kvStore != nil {
 			if storeCloseErr := kvStore.Close(); storeCloseErr != nil {
 				opts.Logger.Error("server: close kv store after init error", "err", storeCloseErr)
@@ -233,7 +255,13 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		clientAddrs[k] = v
 	}
 
-	snapCtx, snapCancel := context.WithCancel(context.Background())
+	auditLogger := opts.AuditLogger
+	if auditLogger == nil {
+		auditLogger = security.NewAuditLogger(opts.Logger)
+	}
+	var snapCtx, secCtx context.Context
+	snapCtx, snapCancel = context.WithCancel(context.Background())
+	secCtx, secCancel = context.WithCancel(context.Background())
 	rt := &NodeRuntime{
 		cfg:              cfg,
 		clientAddrs:      clientAddrs,
@@ -254,6 +282,11 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		applyStopCh:      make(chan struct{}),
 		snapCtx:          snapCtx,
 		snapCancel:       snapCancel,
+		tokenStore:       opts.TokenStore,
+		certReloader:     opts.CertReloader,
+		auditLogger:      auditLogger,
+		secCtx:           secCtx,
+		secCancel:        secCancel,
 	}
 	rt.cachedRole.Store(raft.RoleFollower.String())
 
@@ -320,10 +353,14 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 	rt.raftNode = raftNode
 
 	adm, err := NewAdminServer(AdminOptions{
-		Addr:           cfg.AdminAddr,
-		Logger:         opts.Logger,
-		ReadyFn:        rt.checkReady,
-		MetricsHandler: mReg.Handler(),
+		Addr:             cfg.AdminAddr,
+		Logger:           opts.Logger,
+		ReadyFn:          rt.checkReady,
+		MetricsHandler:   mReg.Handler(),
+		TokenStore:       opts.TokenStore,
+		ProtectAdminHTTP: cfg.Auth.ProtectAdminHTTP,
+		CertReloader:     opts.CertReloader,
+		AuditLogger:      auditLogger,
 	})
 	if err != nil {
 		cleanupOnErr()
@@ -342,6 +379,19 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		}
 	}
 
+	contextAuthFn := opts.ContextAuthFn
+	if contextAuthFn == nil && opts.TokenStore != nil {
+		contextAuthFn = opts.TokenStore.AuthorizeContext
+	}
+	rateLimiter := opts.RateLimiter
+	if rateLimiter == nil && cfg.Auth.RateLimitRPS > 0 {
+		rateLimiter = security.NewRateLimiter(cfg.Auth.RateLimitRPS, cfg.Auth.RateLimitBurst, opts.Clock.Now)
+	}
+	concLimiter := opts.ConcurrencyLimiter
+	if concLimiter == nil && cfg.Auth.MaxConcurrentRequests > 0 {
+		concLimiter = security.NewConcurrencyLimiter(cfg.Auth.MaxConcurrentRequests)
+	}
+
 	clientMaxMsgBytes := cfg.ClientGRPCMaxMessageBytes()
 	extraOpts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(clientMaxMsgBytes),
@@ -351,10 +401,14 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		extraOpts = append(extraOpts, grpc.Creds(opts.ClientServerCreds))
 	}
 	srvOpts := BuildServerOptions(InterceptorConfig{
-		Logger:    opts.Logger,
-		StateFn:   rt.stateForLog,
-		AuthFn:    opts.AuthFn,
-		MetricsFn: metricsFn,
+		Logger:             opts.Logger,
+		StateFn:            rt.stateForLog,
+		AuthFn:             opts.AuthFn,
+		ContextAuthFn:      contextAuthFn,
+		RateLimiter:        rateLimiter,
+		ConcurrencyLimiter: concLimiter,
+		AuditLogger:        auditLogger,
+		MetricsFn:          metricsFn,
 	}, extraOpts...)
 	grpcSrv := grpc.NewServer(srvOpts...)
 	raftkvv1.RegisterKVServiceServer(grpcSrv, &kvServiceServer{rt: rt})
@@ -401,6 +455,21 @@ func (rt *NodeRuntime) Start() error {
 
 	rt.wg.Add(1)
 	go rt.metricsWorker()
+
+	if rt.tokenStore != nil && rt.cfg.Auth.TokenReloadInterval > 0 {
+		rt.wg.Add(1)
+		go func() {
+			defer rt.wg.Done()
+			rt.tokenStore.Watch(rt.secCtx, rt.cfg.Auth.TokenReloadInterval)
+		}()
+	}
+	if rt.certReloader != nil && rt.cfg.TLS.ReloadInterval > 0 {
+		rt.wg.Add(1)
+		go func() {
+			defer rt.wg.Done()
+			rt.certReloader.Watch(rt.secCtx, rt.cfg.TLS.ReloadInterval)
+		}()
+	}
 
 	rt.raftNode.Start()
 
@@ -475,6 +544,9 @@ func (rt *NodeRuntime) doStop(ctx context.Context) error {
 		}
 	}
 
+	if rt.secCancel != nil {
+		rt.secCancel()
+	}
 	if rt.snapCancel != nil {
 		rt.snapCancel()
 	}

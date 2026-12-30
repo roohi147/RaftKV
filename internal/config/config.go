@@ -75,6 +75,12 @@ const (
 	DefaultLSMBloomFPRate = 0.01
 	// DefaultLSMSyncWAL controls fsync durability on LSMEngine's internal WAL.
 	DefaultLSMSyncWAL = true
+	// DefaultTLSReloadInterval controls polling for live certificate/CA rotation (0 disables polling).
+	DefaultTLSReloadInterval = 30 * time.Second
+	// DefaultTLSExpiryWarnWindow sets how early near-expiry TLS certificates trigger warnings.
+	DefaultTLSExpiryWarnWindow = 720 * time.Hour
+	// DefaultAuthTokenReloadInterval controls polling for live bearer-token file reload (0 disables polling).
+	DefaultAuthTokenReloadInterval = 5 * time.Second
 )
 
 // Peer describes a cluster member parsed from `id=host:port`.
@@ -83,17 +89,24 @@ type Peer struct {
 	Addr string
 }
 
-// TLSConfig holds mTLS file paths and enablement state.
+// TLSConfig holds mTLS file paths, rotation intervals, and enablement state.
 type TLSConfig struct {
-	Enabled  bool   `yaml:"enabled"`
-	CAFile   string `yaml:"ca_file"`
-	CertFile string `yaml:"cert_file"`
-	KeyFile  string `yaml:"key_file"`
+	Enabled          bool          `yaml:"enabled"`
+	CAFile           string        `yaml:"ca_file"`
+	CertFile         string        `yaml:"cert_file"`
+	KeyFile          string        `yaml:"key_file"`
+	ReloadInterval   time.Duration `yaml:"reload_interval"`
+	ExpiryWarnWindow time.Duration `yaml:"expiry_warn_window"`
 }
 
-// AuthConfig configures client/admin bearer-token authentication.
+// AuthConfig configures client/admin RBAC token authentication and rate/concurrency limits.
 type AuthConfig struct {
-	TokenFile string `yaml:"token_file"`
+	TokenFile             string        `yaml:"token_file"`
+	TokenReloadInterval   time.Duration `yaml:"token_reload_interval"`
+	ProtectAdminHTTP      bool          `yaml:"protect_admin_http"`
+	RateLimitRPS          float64       `yaml:"rate_limit_rps"`
+	RateLimitBurst        int           `yaml:"rate_limit_burst"`
+	MaxConcurrentRequests int           `yaml:"max_concurrent_requests"`
 }
 
 // Config holds all runtime settings for a raftkv-server node.
@@ -163,14 +176,21 @@ func Default() Config {
 		RequestTimeout:          DefaultRequestTimeout,
 		MaxKeyBytes:             DefaultMaxKeyBytes,
 		MaxValueBytes:           DefaultMaxValueBytes,
-		TLS:                     TLSConfig{Enabled: true},
-		LogLevel:                DefaultLogLevel,
-		LogFormat:               DefaultLogFormat,
-		StorageEngine:           DefaultStorageEngine,
-		LSMMemtableBytes:        DefaultLSMMemtableBytes,
-		LSMCompactionTrigger:    DefaultLSMCompactionTrigger,
-		LSMBloomFPRate:          DefaultLSMBloomFPRate,
-		LSMSyncWAL:              DefaultLSMSyncWAL,
+		TLS: TLSConfig{
+			Enabled:          true,
+			ReloadInterval:   DefaultTLSReloadInterval,
+			ExpiryWarnWindow: DefaultTLSExpiryWarnWindow,
+		},
+		Auth: AuthConfig{
+			TokenReloadInterval: DefaultAuthTokenReloadInterval,
+		},
+		LogLevel:             DefaultLogLevel,
+		LogFormat:            DefaultLogFormat,
+		StorageEngine:        DefaultStorageEngine,
+		LSMMemtableBytes:     DefaultLSMMemtableBytes,
+		LSMCompactionTrigger: DefaultLSMCompactionTrigger,
+		LSMBloomFPRate:       DefaultLSMBloomFPRate,
+		LSMSyncWAL:           DefaultLSMSyncWAL,
 	}
 }
 
@@ -304,6 +324,27 @@ func (c *Config) Validate() error {
 		if c.TLS.CAFile == "" || c.TLS.CertFile == "" || c.TLS.KeyFile == "" {
 			return errors.New("config: tls.ca_file, tls.cert_file, and tls.key_file are required when tls.enabled is true")
 		}
+	}
+	if c.TLS.ReloadInterval < 0 {
+		return errors.New("config: tls.reload_interval must be >= 0")
+	}
+	if c.TLS.ExpiryWarnWindow < 0 {
+		return errors.New("config: tls.expiry_warn_window must be >= 0")
+	}
+	if c.Auth.TokenReloadInterval < 0 {
+		return errors.New("config: auth.token_reload_interval must be >= 0")
+	}
+	if c.Auth.ProtectAdminHTTP && strings.TrimSpace(c.Auth.TokenFile) == "" {
+		return errors.New("config: auth.protect_admin_http requires auth.token_file")
+	}
+	if c.Auth.RateLimitRPS < 0 {
+		return errors.New("config: auth.rate_limit_rps must be >= 0")
+	}
+	if c.Auth.RateLimitBurst < 0 {
+		return errors.New("config: auth.rate_limit_burst must be >= 0")
+	}
+	if c.Auth.MaxConcurrentRequests < 0 {
+		return errors.New("config: auth.max_concurrent_requests must be >= 0")
 	}
 
 	switch strings.ToLower(c.LogLevel) {
@@ -490,6 +531,9 @@ func applyEnvDurations(cfg *Config, getenv func(string) string) error {
 		{"RAFTKV_SNAPSHOT_PROGRESS_TIMEOUT", &cfg.SnapshotProgressTimeout},
 		{"RAFTKV_SNAPSHOT_INSTALL_TIMEOUT", &cfg.SnapshotInstallTimeout},
 		{"RAFTKV_REQUEST_TIMEOUT", &cfg.RequestTimeout},
+		{"RAFTKV_TLS_RELOAD_INTERVAL", &cfg.TLS.ReloadInterval},
+		{"RAFTKV_TLS_EXPIRY_WARN_WINDOW", &cfg.TLS.ExpiryWarnWindow},
+		{"RAFTKV_AUTH_TOKEN_RELOAD_INTERVAL", &cfg.Auth.TokenReloadInterval},
 	}
 	for _, dv := range durVars {
 		if v := getenv(dv.key); v != "" {
@@ -543,6 +587,8 @@ func applyEnvNumbersAndBools(cfg *Config, getenv func(string) string) error {
 		{"RAFTKV_MAX_KEY_BYTES", &cfg.MaxKeyBytes},
 		{"RAFTKV_MAX_VALUE_BYTES", &cfg.MaxValueBytes},
 		{"RAFTKV_LSM_COMPACTION_TRIGGER", &cfg.LSMCompactionTrigger},
+		{"RAFTKV_AUTH_RATE_LIMIT_BURST", &cfg.Auth.RateLimitBurst},
+		{"RAFTKV_MAX_CONCURRENT_REQUESTS", &cfg.Auth.MaxConcurrentRequests},
 	}
 	for _, iv := range intVars {
 		if v := getenv(iv.key); v != "" {
@@ -552,6 +598,20 @@ func applyEnvNumbersAndBools(cfg *Config, getenv func(string) string) error {
 			}
 			*iv.dst = n
 		}
+	}
+	if v := getenv("RAFTKV_AUTH_PROTECT_ADMIN_HTTP"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("config: invalid RAFTKV_AUTH_PROTECT_ADMIN_HTTP=%q: %w", v, err)
+		}
+		cfg.Auth.ProtectAdminHTTP = b
+	}
+	if v := getenv("RAFTKV_AUTH_RATE_LIMIT_RPS"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return fmt.Errorf("config: invalid RAFTKV_AUTH_RATE_LIMIT_RPS=%q: %w", v, err)
+		}
+		cfg.Auth.RateLimitRPS = f
 	}
 	if v := getenv("RAFTKV_LSM_MEMTABLE_BYTES"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -622,7 +682,14 @@ func applyFlags(cfg *Config, args []string) error {
 	fs.StringVar(&cfg.TLS.CAFile, "tls-ca-file", cfg.TLS.CAFile, "TLS CA file")
 	fs.StringVar(&cfg.TLS.CertFile, "tls-cert-file", cfg.TLS.CertFile, "TLS cert file")
 	fs.StringVar(&cfg.TLS.KeyFile, "tls-key-file", cfg.TLS.KeyFile, "TLS key file")
+	fs.DurationVar(&cfg.TLS.ReloadInterval, "tls-reload-interval", cfg.TLS.ReloadInterval, "TLS certificate reload polling interval (0 disables)")
+	fs.DurationVar(&cfg.TLS.ExpiryWarnWindow, "tls-expiry-warn-window", cfg.TLS.ExpiryWarnWindow, "warn when TLS cert expires within this duration")
 	fs.StringVar(&cfg.Auth.TokenFile, "auth-token-file", cfg.Auth.TokenFile, "bearer token file")
+	fs.DurationVar(&cfg.Auth.TokenReloadInterval, "auth-token-reload-interval", cfg.Auth.TokenReloadInterval, "bearer token file reload interval (0 disables)")
+	fs.BoolVar(&cfg.Auth.ProtectAdminHTTP, "auth-protect-admin-http", cfg.Auth.ProtectAdminHTTP, "require bearer auth on HTTP /metrics, /debug/pprof, and reload endpoints")
+	fs.Float64Var(&cfg.Auth.RateLimitRPS, "rate-limit-rps", cfg.Auth.RateLimitRPS, "per-client rate limit in requests/sec (0 disables)")
+	fs.IntVar(&cfg.Auth.RateLimitBurst, "rate-limit-burst", cfg.Auth.RateLimitBurst, "per-client token-bucket burst capacity")
+	fs.IntVar(&cfg.Auth.MaxConcurrentRequests, "max-concurrent-requests", cfg.Auth.MaxConcurrentRequests, "max concurrent active client/admin RPCs (0 disables)")
 	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "log level")
 	fs.StringVar(&cfg.LogFormat, "log-format", cfg.LogFormat, "log format")
 	fs.StringVar(&cfg.StorageEngine, "storage-engine", cfg.StorageEngine, "KV storage engine backend (memory|lsm)")

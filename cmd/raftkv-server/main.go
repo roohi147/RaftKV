@@ -56,30 +56,36 @@ func run(args []string, getenv func(string) string) error {
 	}
 
 	rtOpts := server.RuntimeOptions{
-		Config: cfg,
-		Logger: logger,
+		Config:      cfg,
+		Logger:      logger,
+		AuditLogger: security.NewAuditLogger(logger),
 	}
 
 	if cfg.TLS.Enabled && !cfg.InsecureDev {
-		srvCreds, tlsErr := security.NewServerCredentials(cfg.TLS.CAFile, cfg.TLS.CertFile, cfg.TLS.KeyFile)
+		certReloader, tlsErr := security.NewCertReloader(
+			cfg.TLS.CAFile,
+			cfg.TLS.CertFile,
+			cfg.TLS.KeyFile,
+			cfg.TLS.ExpiryWarnWindow,
+			nil,
+			logger,
+		)
 		if tlsErr != nil {
 			return tlsErr
 		}
-		dialCreds, dialErr := security.NewClientCredentials(cfg.TLS.CAFile, cfg.TLS.CertFile, cfg.TLS.KeyFile, "")
-		if dialErr != nil {
-			return dialErr
-		}
-		rtOpts.PeerServerCreds = srvCreds
-		rtOpts.ClientServerCreds = srvCreds
-		rtOpts.PeerDialCreds = dialCreds
+		rtOpts.CertReloader = certReloader
+		rtOpts.PeerServerCreds = certReloader.ServerCredentials()
+		rtOpts.ClientServerCreds = certReloader.ServerCredentials()
+		rtOpts.PeerDialCreds = certReloader.ClientCredentials("")
 	}
 
 	if cfg.Auth.TokenFile != "" {
-		tokens, tokErr := security.LoadTokens(cfg.Auth.TokenFile)
+		tokenStore, tokErr := security.NewTokenStore(cfg.Auth.TokenFile, logger, nil)
 		if tokErr != nil {
 			return tokErr
 		}
-		rtOpts.AuthFn = security.TokenAuthFunc(tokens)
+		rtOpts.TokenStore = tokenStore
+		rtOpts.ContextAuthFn = tokenStore.AuthorizeContext
 	}
 
 	rt, err := server.NewNodeRuntime(rtOpts)
