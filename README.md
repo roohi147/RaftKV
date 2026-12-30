@@ -74,13 +74,16 @@ go test -race ./...
 
 ## Running a Three-Node Cluster
 
-### Option A: Automated Failover Demo (`make demo`)
+### Option A: Automated Failover Demos (`make demo` & `demos/leader-failure`)
 
-Builds binaries, launches a 3-node local cluster, writes 1,000 deterministic keys, kills the leader with `SIGKILL`, waits for automatic failover, reads back all 1,000 keys linearly, restarts the failed node, verifies catch-up, and cleans up all processes:
+Builds binaries, launches a 3-node local cluster, writes deterministic keys, kills the dynamically detected leader with `SIGKILL`, verifies election failover and linearizable read availability, restarts the crashed node, verifies catch-up, and cleans up all processes:
 
 ```bash
 make demo
+# Or run the modular step-by-step demonstration:
+bash demos/leader-failure/run-all.sh
 ```
+See [docs/DEMO_GUIDE.md](./docs/DEMO_GUIDE.md) and [docs/DEMO_RECORDING_SCRIPT.md](./docs/DEMO_RECORDING_SCRIPT.md).
 
 ### Option B: Manual Three-Terminal Local Cluster (`--insecure-dev`)
 
@@ -161,7 +164,8 @@ Deployment artifacts are organized across [deploy/docker](./deploy/docker), [dep
    - 18 YAML manifests (`deploy/compose/*.yml`, `deploy/k8s/*.yaml`, `deploy/prometheus/*.yml`, `deploy/grafana/provisioning/**/*.yml`, `deploy/helm/raftkv/Chart.yaml`, `values.yaml`) parsed via PyYAML `safe_load_all`.
    - `deploy/grafana/dashboard.json` (11 panels) parsed as valid JSON; `deploy/k8s/configmap.yaml` keys verified against `internal/config/config.go` struct tags.
 3. **Not Yet Executed in a Live Orchestrator:**
-   - `docker`, `kubectl`, and `helm` are not installed on this WSL2 host, so live multi-container Docker Compose chaos (`scripts/chaos-docker.sh`) and live Kubernetes StatefulSet/Helm scheduling remain unexecuted here. Run on a Docker/Kubernetes host via:
+   - The Docker Desktop daemon was not running on the Windows host (`//./pipe/docker_engine` unavailable), `helm` was not installed, and no live `kubectl` cluster context was configured, so live multi-container Docker Compose chaos (`scripts/chaos-docker.sh`), container smoke runs, `helm lint`/`helm template`, and live Kubernetes StatefulSet scheduling remain unexecuted here.
+   - Multi-arch GHCR publishing is automated via [.github/workflows/release-docker.yml](./.github/workflows/release-docker.yml) on release tags (`v*`) or explicit `workflow_dispatch`. Run locally on a Docker/Kubernetes host via:
 
 ```bash
 # Docker Compose (local multi-container stack + Prometheus :9090 + Grafana :3000)
@@ -233,8 +237,9 @@ All benchmarks ran on **one machine** (Windows 11 + WSL2 Ubuntu `6.6.87.2-micros
 - [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) — Charts, full workload matrices, profiling optimization, and raw telemetry caveats
 - [docs/POSTMORTEMS.md](./docs/POSTMORTEMS.md) — Robustness incident postmortems (large batches, slow snapshots, event-loop blocking)
 - [docs/STORAGE_ENGINE.md](./docs/STORAGE_ENGINE.md) · [docs/WAL_FORMAT.md](./docs/WAL_FORMAT.md) · [docs/TRANSACTIONS.md](./docs/TRANSACTIONS.md) · [docs/SNAPSHOT_TRANSFER.md](./docs/SNAPSHOT_TRANSFER.md)
-- [docs/SECURITY.md](./docs/SECURITY.md) · [docs/OPERATIONS.md](./docs/OPERATIONS.md) · [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md) · [docs/INTERVIEW_PREP.md](./docs/INTERVIEW_PREP.md)
-- [RESUME_BULLETS.md](./RESUME_BULLETS.md) · [CHANGELOG.md](./CHANGELOG.md) · [PROGRESS.md](./PROGRESS.md)
+- [docs/SECURITY.md](./docs/SECURITY.md) · [docs/OPERATIONS.md](./docs/OPERATIONS.md) · [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md) · [docs/INTERVIEW_PREPARATION.md](./docs/INTERVIEW_PREPARATION.md) · [docs/INTERVIEW_PREP.md](./docs/INTERVIEW_PREP.md)
+- [docs/DEMO_GUIDE.md](./docs/DEMO_GUIDE.md) · [docs/FINAL_RELEASE_CHECKLIST.md](./docs/FINAL_RELEASE_CHECKLIST.md) · [docs/RELEASE_NOTES_v2.0.0.md](./docs/RELEASE_NOTES_v2.0.0.md)
+- [CHANGELOG.md](./CHANGELOG.md) · [PROGRESS.md](./PROGRESS.md)
 
 ## References
 

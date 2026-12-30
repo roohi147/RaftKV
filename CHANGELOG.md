@@ -64,3 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Portfolio Preparation & Release Engineering (`feat/raftkv-production-hardening`):
   - Added `docs/PORTFOLIO_OVERVIEW.md` and `docs/ENGINEERING_CASE_STUDIES.md` (snapshot fallback pinning, `CheckQuorum` & large-request stalls, `LSMEngine` manifest-failure FD/file cleanup).
   - Updated `README.md`, `docs/ARCHITECTURE.md` (9-subsystem component diagram + Node Recovery path), `docs/BENCHMARKS.md` (Mermaid `xychart-beta` charts), and `scripts/demo.sh` (strict `[PASS]`/`[FAIL]` readiness & catch-up gates).
+- Final Release Engineering (`feat/raftkv-production-hardening`):
+  - Added tag/manual-gated multi-arch GHCR container workflow `.github/workflows/release-docker.yml` (`ghcr.io/roohi147/raftkv:2.0.0`) and multi-platform `BUILDPLATFORM` support in `deploy/docker/Dockerfile`.
+  - Replaced silent optional benchmark suppression in `scripts/demo.sh` with explicit `[ OK ]`/`[WARN]` preload reporting.
+  - Added modular failure-and-recovery demonstration scripts under `demos/leader-failure/`, `docs/DEMO_GUIDE.md`, and `docs/DEMO_RECORDING_SCRIPT.md`.
+  - Added `docs/INTERVIEW_PREPARATION.md` (Raft, WAL, LSM, Snapshot internals, 4 codebase case studies, 75 Q&As), `docs/RELEASE_NOTES_v2.0.0.md`, and `docs/FINAL_RELEASE_CHECKLIST.md`.
+  - Removed internal prompt/resume files (`PROMPT.md`, `RESUME_BULLETS.md`) and stale references prior to public GitHub publication.
