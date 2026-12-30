@@ -23,6 +23,7 @@
      ```
   - `podManagementPolicy: Parallel` ensures `raftkv-0`, `raftkv-1`, `raftkv-2` resolve via the `raftkv-headless` service and elect an initial leader without deadlocking `OrderedReady`.
   - `/var/lib/raftkv/data` is pre-created in the distroless image for UID/GID `65532:65532` (`nonroot`). If upgrading an older root-owned Docker volume, reset volumes with `docker compose down -v`.
+  - Note: on hosts lacking `docker`, `kubectl`, or `helm` binaries, YAML syntax, Grafana JSON, and ConfigMap schema alignment are validated offline, while live container/pod scheduling tests require an environment with those orchestrators installed.
 
 ---
 

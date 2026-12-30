@@ -133,3 +133,39 @@ Measured via `scripts/bench-v2.sh` using `cmd/raftkv-bench` on `feat/raftkv-2.0`
   - `LSMEngine`: **2,897.7 ops/s** (`p50=3.35 ms`, `p99=15.73 ms`, `0 errors`, `18 compactions`, `total_rss=115,444 KiB`), cold 3-node cluster restart & `/readyz` recovery in **644 ms**.
 - **Snapshot Capture Lock-Free Overhead (`go test -bench=BenchmarkCaptureSnapshotVsSyncEncode`):** `O(1)` immutable snapshot capture takes **205.5 ns/op** (`136 B/op`, `3 allocs/op`) vs **3,689,531 ns/op** (`2,576,315 B/op`) for synchronous 5,000-key encoding inside the apply critical section.
 
+---
+
+## Hardening Audit Benchmarks (`feat/raftkv-production-hardening`)
+
+Re-executed reproducibly via `scripts/bench-v2.sh` after all Raft CheckQuorum keepalive, large-request framing, WAL single-alloc encoding, LSM manifest cleanup, and linearizability hardening fixes. Raw outputs (including CPU ticks, RSS memory, `/proc/<pid>/io` `read_bytes`, `total_data_dir_kb`, and `/metrics` `avg_append_rpc_ms` / `avg_snap_ms`) live in [docs/benchmark-results/](./benchmark-results/): [workloads.txt](./benchmark-results/workloads.txt), [compaction_snap_recovery.txt](./benchmark-results/compaction_snap_recovery.txt), and [snapshot_capture_microbench.txt](./benchmark-results/snapshot_capture_microbench.txt).
+
+*(Note: on WSL2 `/tmp` (`tmpfs`), kernel `write_bytes` in `/proc/<pid>/io` reports `0`; persistent/on-disk size is recorded directly via `total_data_dir_kb` and `raftkv_storage_disk_bytes`.)*
+
+### 1. MemoryEngine vs LSMEngine (3-Node, 12 Clients, `fsync=always`, 3-Run Median & Min–Max)
+
+| Workload | Memory Median (Min–Max ops/s) | Memory p50 / p99 (ms) | LSM Median (Min–Max ops/s) | LSM p50 / p99 (ms) |
+|---|---:|---:|---:|---:|
+| Random Write | 7,852.7 (7,362.1–10,199.8) | 1.43 / 3.57 | 6,754.8 (6,717.9–7,144.7) | 1.65 / 4.20 |
+| Sequential Write | 7,760.9 (7,290.4–9,688.2) | 1.45 / 3.46 | 6,807.2 (5,945.5–7,054.9) | 1.64 / 4.45 |
+| Random Read (`ReadIndex`) | 11,022.7 (10,758.8–12,301.4) | 1.05 / 2.38 | 9,949.1 (9,906.5–9,976.8) | 1.15 / 2.80 |
+| Sequential Read (`ReadIndex`) | 10,791.5 (10,689.9–13,482.6) | 1.07 / 2.47 | 10,006.5 (9,916.1–10,265.6) | 1.14 / 2.75 |
+| Mixed 50/50 | 9,535.8 (9,421.4–10,539.6) | 1.18 / 2.85 | 8,195.8 (8,137.3–8,500.5) | 1.31 / 3.83 |
+| Range Scan (`limit=50`) | 9,334.4 (5,161.4–9,482.0) | 1.19 / 3.16 | 2,756.3 (2,598.3–7,576.6) | 4.02 / 10.83 |
+| Prefix Scan (`limit=50`) | 9,373.1 (9,163.0–9,517.1) | 1.20 / 3.16 | 2,665.8 (2,573.2–6,998.6) | 4.18 / 10.94 |
+| Atomic 3-Key Txn | 7,225.6 (6,274.7–7,230.2) | 1.56 / 3.99 | 6,405.3 (6,369.3–6,418.0) | 1.74 / 4.74 |
+
+### 2. 3-Node vs 5-Node & Replication Latency (LSMEngine, 3-Run Median)
+
+| Workload | 3-Node LSM Median (ops/s, p50 / p99 ms) | 5-Node LSM Median (ops/s, p50 / p99 ms) |
+|---|---:|---:|
+| Random Write | 6,754.8 (1.65 / 4.20) | 4,444.5 (2.43 / 7.18) |
+| Mixed 50/50 | 8,195.8 (1.31 / 3.83) | 5,557.4 (1.95 / 5.74) |
+| Atomic 3-Key Txn | 6,405.3 (1.74 / 4.74) | 4,167.1 (2.58 / 8.49) |
+
+- **Resource & Replication Telemetry:** 3-node LSM runs averaged `0.786 ms` mean `AppendEntries` RTT (`total_rss=247,764–262,284 KiB`, `cpu_ticks=15,414–16,263`, `total_data_dir=93,764–97,380 KiB`); 5-node LSM runs averaged `1.271 ms` mean `AppendEntries` RTT (`total_rss=363,804–366,060 KiB`, `cpu_ticks=7,008–7,017`).
+- **Compaction Under Load (`64 KiB` memtable, `trigger=2`, 5 s, 1 KiB writes):** **5,462.2 ops/s** (`27,316 ops`, `0 errors`, `p50=2.00 ms`, `p99=5.43 ms`) with **324 L0->L1 compactions** keeping storage bytes at `231,213 B` (`total_rss=337,148 KiB`).
+- **Snapshot Under Load (`threshold=500`, 1 KiB writes) & Cold Restart Recovery:**
+  - `MemoryEngine`: **5,556.4 ops/s** (`p50=1.95 ms`, `p99=5.32 ms`, `0 errors`, `avg_snap_ms=0.804 ms`), cluster recovery to `/readyz` in **869 ms**.
+  - `LSMEngine`: **4,814.7 ops/s** (`p50=2.13 ms`, `p99=8.46 ms`, `0 errors`, `29 compactions`, `avg_snap_ms=0.812 ms`), cluster recovery to `/readyz` in **632 ms**.
+- **Snapshot Capture Microbenchmark (`BenchmarkCaptureImmutableVsFullEncode`, 1,000 keys):** `CaptureImmutableSnapshotOnly` took **215.2 ns/op** (`224 B/op`, `5 allocs/op`) vs **800,989 ns/op** (`1,272,333 B/op`, `5,026 allocs/op`) for `FullSyncEncodeSnapshot`.
+

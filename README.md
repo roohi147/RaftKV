@@ -112,7 +112,7 @@ Precedence: **CLI flags > environment variables (`RAFTKV_*`) > YAML file (`--con
 
 ## Benchmarks & Profiling
 
-All benchmarks ran on localhost loopback TCP in WSL2 Ubuntu (Intel Core i7-1165G7, 8 GB RAM, 477 GB NVMe SSD). Full methodology, 24-cell matrix, 64 MiB before/after snapshot results, Memory vs LSM comparison, compaction under load, recovery durations, and raw files live in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) and [docs/bench/](./docs/bench/).
+All benchmarks ran on localhost loopback TCP in WSL2 Ubuntu (Intel Core i7-1165G7, 8 GB RAM, 477 GB NVMe SSD). Full methodology, 24-cell matrix, 64 MiB before/after snapshot results, Memory vs LSM comparison, compaction under load, recovery durations, and raw files live in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md), [docs/bench/](./docs/bench/), and [docs/benchmark-results/](./docs/benchmark-results/).
 
 ### RaftKV 2.0 MemoryEngine vs. LSMEngine (3-Node, 12 Clients, `fsync=always`, 3-Run Median)
 
@@ -136,7 +136,7 @@ All benchmarks ran on localhost loopback TCP in WSL2 Ubuntu (Intel Core i7-1165G
 ## Testing Strategy
 
 - **Unit & Fault-Injected Raft Simulation (`internal/raft`, `internal/storage`, `internal/snapshot`, `internal/wal`, `internal/kv`, `internal/security`, `internal/server`):** All tests run under `-race` with `goleak.VerifyTestMain`, `FakeClock`, `SimNet`, seeded fault injection (`RAFTKV_SEED`), and crash-point simulation.
-- **Linearizability Verification (`test/linearizability`):** Real multi-process clusters with `SIGKILL`, TCP partition proxy, uncertain timeout modeling, and Porcupine checking for both single-key (`Put`/`Get`/`Delete`/`CAS`) and multi-key (`ScanPrefix` + `Txn`) workloads.
+- **Linearizability Verification (`test/linearizability`):** Real multi-process clusters with `SIGKILL`, TCP partition & latency proxy, snapshot compaction, uncertain timeout modeling, and Porcupine checking for both single-key (`Put`/`Get`/`Delete`/`CAS`, 20 chaos runs × 1,080 ops verified) and multi-key (`Put`/`Delete`/`Scan`/`ScanPrefix`/conditional `Txn`) workloads.
 - **Native Fuzzing:** 9 fuzz targets covering WAL records, snapshot headers, staging metadata, SSTable blocks, sparse indexes, Bloom filters, manifests, protobuf commands, and scan tokens.
 
 ---
@@ -147,7 +147,7 @@ All benchmarks ran on localhost loopback TCP in WSL2 Ubuntu (Intel Core i7-1165G
 - **No leader leases or follower reads:** Linearizable reads always verify leadership via a `ReadIndex` heartbeat quorum round.
 - **Bounded single-entry transaction size:** Atomic `Txn` requests are capped (`max_txn_conditions=64`, `max_txn_ops=64`) to fit within one replicated Raft entry.
 - **Same-machine benchmark environment:** All reported measurements ran on one host (WSL2 loopback TCP); real multi-AZ network RTT and dedicated hardware NVMe `fsync` latencies will differ.
-- **Single-host Docker Compose:** `deploy/compose` containers share one host machine; cross-machine fault isolation requires multi-node Kubernetes (`deploy/k8s` or `deploy/helm/raftkv`) with `podAntiAffinity`.
+- **Single-host Docker Compose & environment-dependent cluster deployment:** `deploy/compose` containers share one host machine; cross-machine fault isolation requires multi-node Kubernetes (`deploy/k8s` or `deploy/helm/raftkv`) with `podAntiAffinity`. Where `docker`, `kubectl`, and `helm` are not installed on the build host, deployment manifests are verified via YAML/JSON/config validation rather than live cluster deployment.
 
 ## Future Work
 

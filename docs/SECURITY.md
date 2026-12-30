@@ -44,3 +44,7 @@ RaftKV 2.0 secures client, peer, and administrative interfaces with defense in d
 5. **Audit Logging & Secret Hygiene**
    - All `AdminService/*` calls, denied auth/RBAC checks, rate-limit denials, token reloads/revocations, and TLS rotations emit structured logs with `audit: true`, `actor`, `roles`, `action`, `request_id`, `remote_addr`, and `outcome`.
    - Raw bearer tokens, KV values, and private keys are never recorded in `AuthIdentity`, structured logs, or audit output.
+
+6. **Vulnerability Verification (`govulncheck`)**
+   - Dependency scanning with `govulncheck ./...` flagged `GO-2026-7051`, `GO-2026-7052`, `GO-2026-6866`, and `GO-2026-6860` in `golang.org/x/net@v0.60.0` (including the `http.Client.Do` path in `cmd/raftkv`).
+   - Upgraded `golang.org/x/net` to `v0.64.0` cleanly via `go get` + `go mod tidy`; subsequent `govulncheck ./...` reported `No vulnerabilities found.`
