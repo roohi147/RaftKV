@@ -130,10 +130,35 @@ message InstallSnapshotRequest {
   uint64 offset = 6;
   bytes data = 7;
   bool done = 8;
+  string transfer_id = 9;
+  uint64 total_bytes = 10;
+  uint32 total_crc32c = 11;
+  uint64 chunk_seq = 12;
+  uint32 chunk_crc32c = 13;
 }
 
 message InstallSnapshotResponse {
   uint64 term = 1;
+  uint64 accepted_offset = 2;
+  string transfer_id = 3;
+  bool completed = 4;
+}
+
+message GetSnapshotTransferStatusRequest {
+  uint64 term = 1;
+  string leader_id = 2;
+  string transfer_id = 3;
+  uint64 last_included_index = 4;
+  uint64 last_included_term = 5;
+  uint64 total_bytes = 6;
+  uint32 total_crc32c = 7;
+}
+
+message GetSnapshotTransferStatusResponse {
+  uint64 term = 1;
+  string transfer_id = 2;
+  uint64 accepted_offset = 3;
+  bool exists = 4;
 }
 
 message TimeoutNowRequest {
@@ -150,5 +175,6 @@ service RaftService {
   rpc PreVote(PreVoteRequest) returns (PreVoteResponse);
   rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
   rpc InstallSnapshot(stream InstallSnapshotRequest) returns (InstallSnapshotResponse);
+  rpc GetSnapshotTransferStatus(GetSnapshotTransferStatusRequest) returns (GetSnapshotTransferStatusResponse);
   rpc TimeoutNow(TimeoutNowRequest) returns (TimeoutNowResponse);
 }

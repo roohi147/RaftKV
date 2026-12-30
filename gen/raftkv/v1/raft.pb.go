@@ -1079,6 +1079,11 @@ type InstallSnapshotRequest struct {
 	Offset            uint64                 `protobuf:"varint,6,opt,name=offset,proto3" json:"offset,omitempty"`
 	Data              []byte                 `protobuf:"bytes,7,opt,name=data,proto3" json:"data,omitempty"`
 	Done              bool                   `protobuf:"varint,8,opt,name=done,proto3" json:"done,omitempty"`
+	TransferId        string                 `protobuf:"bytes,9,opt,name=transfer_id,json=transferId,proto3" json:"transfer_id,omitempty"`
+	TotalBytes        uint64                 `protobuf:"varint,10,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	TotalCrc32C       uint32                 `protobuf:"varint,11,opt,name=total_crc32c,json=totalCrc32c,proto3" json:"total_crc32c,omitempty"`
+	ChunkSeq          uint64                 `protobuf:"varint,12,opt,name=chunk_seq,json=chunkSeq,proto3" json:"chunk_seq,omitempty"`
+	ChunkCrc32C       uint32                 `protobuf:"varint,13,opt,name=chunk_crc32c,json=chunkCrc32c,proto3" json:"chunk_crc32c,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -1169,11 +1174,49 @@ func (x *InstallSnapshotRequest) GetDone() bool {
 	return false
 }
 
+func (x *InstallSnapshotRequest) GetTransferId() string {
+	if x != nil {
+		return x.TransferId
+	}
+	return ""
+}
+
+func (x *InstallSnapshotRequest) GetTotalBytes() uint64 {
+	if x != nil {
+		return x.TotalBytes
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetTotalCrc32C() uint32 {
+	if x != nil {
+		return x.TotalCrc32C
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetChunkSeq() uint64 {
+	if x != nil {
+		return x.ChunkSeq
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetChunkCrc32C() uint32 {
+	if x != nil {
+		return x.ChunkCrc32C
+	}
+	return 0
+}
+
 type InstallSnapshotResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Term          uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Term           uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	AcceptedOffset uint64                 `protobuf:"varint,2,opt,name=accepted_offset,json=acceptedOffset,proto3" json:"accepted_offset,omitempty"`
+	TransferId     string                 `protobuf:"bytes,3,opt,name=transfer_id,json=transferId,proto3" json:"transfer_id,omitempty"`
+	Completed      bool                   `protobuf:"varint,4,opt,name=completed,proto3" json:"completed,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *InstallSnapshotResponse) Reset() {
@@ -1213,6 +1256,187 @@ func (x *InstallSnapshotResponse) GetTerm() uint64 {
 	return 0
 }
 
+func (x *InstallSnapshotResponse) GetAcceptedOffset() uint64 {
+	if x != nil {
+		return x.AcceptedOffset
+	}
+	return 0
+}
+
+func (x *InstallSnapshotResponse) GetTransferId() string {
+	if x != nil {
+		return x.TransferId
+	}
+	return ""
+}
+
+func (x *InstallSnapshotResponse) GetCompleted() bool {
+	if x != nil {
+		return x.Completed
+	}
+	return false
+}
+
+type GetSnapshotTransferStatusRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Term              uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	LeaderId          string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	TransferId        string                 `protobuf:"bytes,3,opt,name=transfer_id,json=transferId,proto3" json:"transfer_id,omitempty"`
+	LastIncludedIndex uint64                 `protobuf:"varint,4,opt,name=last_included_index,json=lastIncludedIndex,proto3" json:"last_included_index,omitempty"`
+	LastIncludedTerm  uint64                 `protobuf:"varint,5,opt,name=last_included_term,json=lastIncludedTerm,proto3" json:"last_included_term,omitempty"`
+	TotalBytes        uint64                 `protobuf:"varint,6,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	TotalCrc32C       uint32                 `protobuf:"varint,7,opt,name=total_crc32c,json=totalCrc32c,proto3" json:"total_crc32c,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *GetSnapshotTransferStatusRequest) Reset() {
+	*x = GetSnapshotTransferStatusRequest{}
+	mi := &file_raftkv_v1_raft_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSnapshotTransferStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSnapshotTransferStatusRequest) ProtoMessage() {}
+
+func (x *GetSnapshotTransferStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_raftkv_v1_raft_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSnapshotTransferStatusRequest.ProtoReflect.Descriptor instead.
+func (*GetSnapshotTransferStatusRequest) Descriptor() ([]byte, []int) {
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *GetSnapshotTransferStatusRequest) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *GetSnapshotTransferStatusRequest) GetLeaderId() string {
+	if x != nil {
+		return x.LeaderId
+	}
+	return ""
+}
+
+func (x *GetSnapshotTransferStatusRequest) GetTransferId() string {
+	if x != nil {
+		return x.TransferId
+	}
+	return ""
+}
+
+func (x *GetSnapshotTransferStatusRequest) GetLastIncludedIndex() uint64 {
+	if x != nil {
+		return x.LastIncludedIndex
+	}
+	return 0
+}
+
+func (x *GetSnapshotTransferStatusRequest) GetLastIncludedTerm() uint64 {
+	if x != nil {
+		return x.LastIncludedTerm
+	}
+	return 0
+}
+
+func (x *GetSnapshotTransferStatusRequest) GetTotalBytes() uint64 {
+	if x != nil {
+		return x.TotalBytes
+	}
+	return 0
+}
+
+func (x *GetSnapshotTransferStatusRequest) GetTotalCrc32C() uint32 {
+	if x != nil {
+		return x.TotalCrc32C
+	}
+	return 0
+}
+
+type GetSnapshotTransferStatusResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Term           uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	TransferId     string                 `protobuf:"bytes,2,opt,name=transfer_id,json=transferId,proto3" json:"transfer_id,omitempty"`
+	AcceptedOffset uint64                 `protobuf:"varint,3,opt,name=accepted_offset,json=acceptedOffset,proto3" json:"accepted_offset,omitempty"`
+	Exists         bool                   `protobuf:"varint,4,opt,name=exists,proto3" json:"exists,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *GetSnapshotTransferStatusResponse) Reset() {
+	*x = GetSnapshotTransferStatusResponse{}
+	mi := &file_raftkv_v1_raft_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSnapshotTransferStatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSnapshotTransferStatusResponse) ProtoMessage() {}
+
+func (x *GetSnapshotTransferStatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_raftkv_v1_raft_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSnapshotTransferStatusResponse.ProtoReflect.Descriptor instead.
+func (*GetSnapshotTransferStatusResponse) Descriptor() ([]byte, []int) {
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *GetSnapshotTransferStatusResponse) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *GetSnapshotTransferStatusResponse) GetTransferId() string {
+	if x != nil {
+		return x.TransferId
+	}
+	return ""
+}
+
+func (x *GetSnapshotTransferStatusResponse) GetAcceptedOffset() uint64 {
+	if x != nil {
+		return x.AcceptedOffset
+	}
+	return 0
+}
+
+func (x *GetSnapshotTransferStatusResponse) GetExists() bool {
+	if x != nil {
+		return x.Exists
+	}
+	return false
+}
+
 type TimeoutNowRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Term          uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
@@ -1223,7 +1447,7 @@ type TimeoutNowRequest struct {
 
 func (x *TimeoutNowRequest) Reset() {
 	*x = TimeoutNowRequest{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[13]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1235,7 +1459,7 @@ func (x *TimeoutNowRequest) String() string {
 func (*TimeoutNowRequest) ProtoMessage() {}
 
 func (x *TimeoutNowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[13]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1248,7 +1472,7 @@ func (x *TimeoutNowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimeoutNowRequest.ProtoReflect.Descriptor instead.
 func (*TimeoutNowRequest) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{13}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *TimeoutNowRequest) GetTerm() uint64 {
@@ -1274,7 +1498,7 @@ type TimeoutNowResponse struct {
 
 func (x *TimeoutNowResponse) Reset() {
 	*x = TimeoutNowResponse{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[14]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1286,7 +1510,7 @@ func (x *TimeoutNowResponse) String() string {
 func (*TimeoutNowResponse) ProtoMessage() {}
 
 func (x *TimeoutNowResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[14]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1299,7 +1523,7 @@ func (x *TimeoutNowResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimeoutNowResponse.ProtoReflect.Descriptor instead.
 func (*TimeoutNowResponse) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{14}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *TimeoutNowResponse) GetTerm() uint64 {
@@ -1376,7 +1600,7 @@ const file_raftkv_v1_raft_proto_rawDesc = "" +
 	"\x0econflict_index\x18\x03 \x01(\x04R\rconflictIndex\x12#\n" +
 	"\rconflict_term\x18\x04 \x01(\x04R\fconflictTerm\x12\x1f\n" +
 	"\vmatch_index\x18\x05 \x01(\x04R\n" +
-	"matchIndex\"\x9a\x02\n" +
+	"matchIndex\"\xbf\x03\n" +
 	"\x16InstallSnapshotRequest\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12.\n" +
@@ -1387,9 +1611,37 @@ const file_raftkv_v1_raft_proto_rawDesc = "" +
 	"membership\x12\x16\n" +
 	"\x06offset\x18\x06 \x01(\x04R\x06offset\x12\x12\n" +
 	"\x04data\x18\a \x01(\fR\x04data\x12\x12\n" +
-	"\x04done\x18\b \x01(\bR\x04done\"-\n" +
+	"\x04done\x18\b \x01(\bR\x04done\x12\x1f\n" +
+	"\vtransfer_id\x18\t \x01(\tR\n" +
+	"transferId\x12\x1f\n" +
+	"\vtotal_bytes\x18\n" +
+	" \x01(\x04R\n" +
+	"totalBytes\x12!\n" +
+	"\ftotal_crc32c\x18\v \x01(\rR\vtotalCrc32c\x12\x1b\n" +
+	"\tchunk_seq\x18\f \x01(\x04R\bchunkSeq\x12!\n" +
+	"\fchunk_crc32c\x18\r \x01(\rR\vchunkCrc32c\"\x95\x01\n" +
 	"\x17InstallSnapshotResponse\x12\x12\n" +
-	"\x04term\x18\x01 \x01(\x04R\x04term\"D\n" +
+	"\x04term\x18\x01 \x01(\x04R\x04term\x12'\n" +
+	"\x0faccepted_offset\x18\x02 \x01(\x04R\x0eacceptedOffset\x12\x1f\n" +
+	"\vtransfer_id\x18\x03 \x01(\tR\n" +
+	"transferId\x12\x1c\n" +
+	"\tcompleted\x18\x04 \x01(\bR\tcompleted\"\x96\x02\n" +
+	" GetSnapshotTransferStatusRequest\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
+	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12\x1f\n" +
+	"\vtransfer_id\x18\x03 \x01(\tR\n" +
+	"transferId\x12.\n" +
+	"\x13last_included_index\x18\x04 \x01(\x04R\x11lastIncludedIndex\x12,\n" +
+	"\x12last_included_term\x18\x05 \x01(\x04R\x10lastIncludedTerm\x12\x1f\n" +
+	"\vtotal_bytes\x18\x06 \x01(\x04R\n" +
+	"totalBytes\x12!\n" +
+	"\ftotal_crc32c\x18\a \x01(\rR\vtotalCrc32c\"\x99\x01\n" +
+	"!GetSnapshotTransferStatusResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1f\n" +
+	"\vtransfer_id\x18\x02 \x01(\tR\n" +
+	"transferId\x12'\n" +
+	"\x0faccepted_offset\x18\x03 \x01(\x04R\x0eacceptedOffset\x12\x16\n" +
+	"\x06exists\x18\x04 \x01(\bR\x06exists\"D\n" +
 	"\x11TimeoutNowRequest\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\"(\n" +
@@ -1420,12 +1672,13 @@ const file_raftkv_v1_raft_proto_rawDesc = "" +
 	"\tTxnOpType\x12\x1b\n" +
 	"\x17TXN_OP_TYPE_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fTXN_OP_TYPE_PUT\x10\x01\x12\x16\n" +
-	"\x12TXN_OP_TYPE_DELETE\x10\x022\x98\x03\n" +
+	"\x12TXN_OP_TYPE_DELETE\x10\x022\x90\x04\n" +
 	"\vRaftService\x12L\n" +
 	"\vRequestVote\x12\x1d.raftkv.v1.RequestVoteRequest\x1a\x1e.raftkv.v1.RequestVoteResponse\x12@\n" +
 	"\aPreVote\x12\x19.raftkv.v1.PreVoteRequest\x1a\x1a.raftkv.v1.PreVoteResponse\x12R\n" +
 	"\rAppendEntries\x12\x1f.raftkv.v1.AppendEntriesRequest\x1a .raftkv.v1.AppendEntriesResponse\x12Z\n" +
-	"\x0fInstallSnapshot\x12!.raftkv.v1.InstallSnapshotRequest\x1a\".raftkv.v1.InstallSnapshotResponse(\x01\x12I\n" +
+	"\x0fInstallSnapshot\x12!.raftkv.v1.InstallSnapshotRequest\x1a\".raftkv.v1.InstallSnapshotResponse(\x01\x12v\n" +
+	"\x19GetSnapshotTransferStatus\x12+.raftkv.v1.GetSnapshotTransferStatusRequest\x1a,.raftkv.v1.GetSnapshotTransferStatusResponse\x12I\n" +
 	"\n" +
 	"TimeoutNow\x12\x1c.raftkv.v1.TimeoutNowRequest\x1a\x1d.raftkv.v1.TimeoutNowResponseB\x92\x01\n" +
 	"\rcom.raftkv.v1B\tRaftProtoP\x01Z1github.com/roohi147/raftkv/gen/raftkv/v1;raftkvv1\xa2\x02\x03RXX\xaa\x02\tRaftkv.V1\xca\x02\tRaftkv\\V1\xe2\x02\x15Raftkv\\V1\\GPBMetadata\xea\x02\n" +
@@ -1444,28 +1697,30 @@ func file_raftkv_v1_raft_proto_rawDescGZIP() []byte {
 }
 
 var file_raftkv_v1_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_raftkv_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_raftkv_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_raftkv_v1_raft_proto_goTypes = []any{
-	(EntryKind)(0),                  // 0: raftkv.v1.EntryKind
-	(MemberRole)(0),                 // 1: raftkv.v1.MemberRole
-	(CommandType)(0),                // 2: raftkv.v1.CommandType
-	(TxnCompareTarget)(0),           // 3: raftkv.v1.TxnCompareTarget
-	(TxnOpType)(0),                  // 4: raftkv.v1.TxnOpType
-	(*Member)(nil),                  // 5: raftkv.v1.Member
-	(*LogEntry)(nil),                // 6: raftkv.v1.LogEntry
-	(*TxnCondition)(nil),            // 7: raftkv.v1.TxnCondition
-	(*TxnOp)(nil),                   // 8: raftkv.v1.TxnOp
-	(*Command)(nil),                 // 9: raftkv.v1.Command
-	(*RequestVoteRequest)(nil),      // 10: raftkv.v1.RequestVoteRequest
-	(*RequestVoteResponse)(nil),     // 11: raftkv.v1.RequestVoteResponse
-	(*PreVoteRequest)(nil),          // 12: raftkv.v1.PreVoteRequest
-	(*PreVoteResponse)(nil),         // 13: raftkv.v1.PreVoteResponse
-	(*AppendEntriesRequest)(nil),    // 14: raftkv.v1.AppendEntriesRequest
-	(*AppendEntriesResponse)(nil),   // 15: raftkv.v1.AppendEntriesResponse
-	(*InstallSnapshotRequest)(nil),  // 16: raftkv.v1.InstallSnapshotRequest
-	(*InstallSnapshotResponse)(nil), // 17: raftkv.v1.InstallSnapshotResponse
-	(*TimeoutNowRequest)(nil),       // 18: raftkv.v1.TimeoutNowRequest
-	(*TimeoutNowResponse)(nil),      // 19: raftkv.v1.TimeoutNowResponse
+	(EntryKind)(0),                            // 0: raftkv.v1.EntryKind
+	(MemberRole)(0),                           // 1: raftkv.v1.MemberRole
+	(CommandType)(0),                          // 2: raftkv.v1.CommandType
+	(TxnCompareTarget)(0),                     // 3: raftkv.v1.TxnCompareTarget
+	(TxnOpType)(0),                            // 4: raftkv.v1.TxnOpType
+	(*Member)(nil),                            // 5: raftkv.v1.Member
+	(*LogEntry)(nil),                          // 6: raftkv.v1.LogEntry
+	(*TxnCondition)(nil),                      // 7: raftkv.v1.TxnCondition
+	(*TxnOp)(nil),                             // 8: raftkv.v1.TxnOp
+	(*Command)(nil),                           // 9: raftkv.v1.Command
+	(*RequestVoteRequest)(nil),                // 10: raftkv.v1.RequestVoteRequest
+	(*RequestVoteResponse)(nil),               // 11: raftkv.v1.RequestVoteResponse
+	(*PreVoteRequest)(nil),                    // 12: raftkv.v1.PreVoteRequest
+	(*PreVoteResponse)(nil),                   // 13: raftkv.v1.PreVoteResponse
+	(*AppendEntriesRequest)(nil),              // 14: raftkv.v1.AppendEntriesRequest
+	(*AppendEntriesResponse)(nil),             // 15: raftkv.v1.AppendEntriesResponse
+	(*InstallSnapshotRequest)(nil),            // 16: raftkv.v1.InstallSnapshotRequest
+	(*InstallSnapshotResponse)(nil),           // 17: raftkv.v1.InstallSnapshotResponse
+	(*GetSnapshotTransferStatusRequest)(nil),  // 18: raftkv.v1.GetSnapshotTransferStatusRequest
+	(*GetSnapshotTransferStatusResponse)(nil), // 19: raftkv.v1.GetSnapshotTransferStatusResponse
+	(*TimeoutNowRequest)(nil),                 // 20: raftkv.v1.TimeoutNowRequest
+	(*TimeoutNowResponse)(nil),                // 21: raftkv.v1.TimeoutNowResponse
 }
 var file_raftkv_v1_raft_proto_depIdxs = []int32{
 	1,  // 0: raftkv.v1.Member.role:type_name -> raftkv.v1.MemberRole
@@ -1481,14 +1736,16 @@ var file_raftkv_v1_raft_proto_depIdxs = []int32{
 	12, // 10: raftkv.v1.RaftService.PreVote:input_type -> raftkv.v1.PreVoteRequest
 	14, // 11: raftkv.v1.RaftService.AppendEntries:input_type -> raftkv.v1.AppendEntriesRequest
 	16, // 12: raftkv.v1.RaftService.InstallSnapshot:input_type -> raftkv.v1.InstallSnapshotRequest
-	18, // 13: raftkv.v1.RaftService.TimeoutNow:input_type -> raftkv.v1.TimeoutNowRequest
-	11, // 14: raftkv.v1.RaftService.RequestVote:output_type -> raftkv.v1.RequestVoteResponse
-	13, // 15: raftkv.v1.RaftService.PreVote:output_type -> raftkv.v1.PreVoteResponse
-	15, // 16: raftkv.v1.RaftService.AppendEntries:output_type -> raftkv.v1.AppendEntriesResponse
-	17, // 17: raftkv.v1.RaftService.InstallSnapshot:output_type -> raftkv.v1.InstallSnapshotResponse
-	19, // 18: raftkv.v1.RaftService.TimeoutNow:output_type -> raftkv.v1.TimeoutNowResponse
-	14, // [14:19] is the sub-list for method output_type
-	9,  // [9:14] is the sub-list for method input_type
+	18, // 13: raftkv.v1.RaftService.GetSnapshotTransferStatus:input_type -> raftkv.v1.GetSnapshotTransferStatusRequest
+	20, // 14: raftkv.v1.RaftService.TimeoutNow:input_type -> raftkv.v1.TimeoutNowRequest
+	11, // 15: raftkv.v1.RaftService.RequestVote:output_type -> raftkv.v1.RequestVoteResponse
+	13, // 16: raftkv.v1.RaftService.PreVote:output_type -> raftkv.v1.PreVoteResponse
+	15, // 17: raftkv.v1.RaftService.AppendEntries:output_type -> raftkv.v1.AppendEntriesResponse
+	17, // 18: raftkv.v1.RaftService.InstallSnapshot:output_type -> raftkv.v1.InstallSnapshotResponse
+	19, // 19: raftkv.v1.RaftService.GetSnapshotTransferStatus:output_type -> raftkv.v1.GetSnapshotTransferStatusResponse
+	21, // 20: raftkv.v1.RaftService.TimeoutNow:output_type -> raftkv.v1.TimeoutNowResponse
+	15, // [15:21] is the sub-list for method output_type
+	9,  // [9:15] is the sub-list for method input_type
 	9,  // [9:9] is the sub-list for extension type_name
 	9,  // [9:9] is the sub-list for extension extendee
 	0,  // [0:9] is the sub-list for field type_name
@@ -1505,7 +1762,7 @@ func file_raftkv_v1_raft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_raftkv_v1_raft_proto_rawDesc), len(file_raftkv_v1_raft_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   15,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

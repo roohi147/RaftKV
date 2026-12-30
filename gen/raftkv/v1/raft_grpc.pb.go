@@ -19,11 +19,12 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	RaftService_RequestVote_FullMethodName     = "/raftkv.v1.RaftService/RequestVote"
-	RaftService_PreVote_FullMethodName         = "/raftkv.v1.RaftService/PreVote"
-	RaftService_AppendEntries_FullMethodName   = "/raftkv.v1.RaftService/AppendEntries"
-	RaftService_InstallSnapshot_FullMethodName = "/raftkv.v1.RaftService/InstallSnapshot"
-	RaftService_TimeoutNow_FullMethodName      = "/raftkv.v1.RaftService/TimeoutNow"
+	RaftService_RequestVote_FullMethodName               = "/raftkv.v1.RaftService/RequestVote"
+	RaftService_PreVote_FullMethodName                   = "/raftkv.v1.RaftService/PreVote"
+	RaftService_AppendEntries_FullMethodName             = "/raftkv.v1.RaftService/AppendEntries"
+	RaftService_InstallSnapshot_FullMethodName           = "/raftkv.v1.RaftService/InstallSnapshot"
+	RaftService_GetSnapshotTransferStatus_FullMethodName = "/raftkv.v1.RaftService/GetSnapshotTransferStatus"
+	RaftService_TimeoutNow_FullMethodName                = "/raftkv.v1.RaftService/TimeoutNow"
 )
 
 // RaftServiceClient is the client API for RaftService service.
@@ -34,6 +35,7 @@ type RaftServiceClient interface {
 	PreVote(ctx context.Context, in *PreVoteRequest, opts ...grpc.CallOption) (*PreVoteResponse, error)
 	AppendEntries(ctx context.Context, in *AppendEntriesRequest, opts ...grpc.CallOption) (*AppendEntriesResponse, error)
 	InstallSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[InstallSnapshotRequest, InstallSnapshotResponse], error)
+	GetSnapshotTransferStatus(ctx context.Context, in *GetSnapshotTransferStatusRequest, opts ...grpc.CallOption) (*GetSnapshotTransferStatusResponse, error)
 	TimeoutNow(ctx context.Context, in *TimeoutNowRequest, opts ...grpc.CallOption) (*TimeoutNowResponse, error)
 }
 
@@ -88,6 +90,16 @@ func (c *raftServiceClient) InstallSnapshot(ctx context.Context, opts ...grpc.Ca
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RaftService_InstallSnapshotClient = grpc.ClientStreamingClient[InstallSnapshotRequest, InstallSnapshotResponse]
 
+func (c *raftServiceClient) GetSnapshotTransferStatus(ctx context.Context, in *GetSnapshotTransferStatusRequest, opts ...grpc.CallOption) (*GetSnapshotTransferStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetSnapshotTransferStatusResponse)
+	err := c.cc.Invoke(ctx, RaftService_GetSnapshotTransferStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *raftServiceClient) TimeoutNow(ctx context.Context, in *TimeoutNowRequest, opts ...grpc.CallOption) (*TimeoutNowResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(TimeoutNowResponse)
@@ -106,6 +118,7 @@ type RaftServiceServer interface {
 	PreVote(context.Context, *PreVoteRequest) (*PreVoteResponse, error)
 	AppendEntries(context.Context, *AppendEntriesRequest) (*AppendEntriesResponse, error)
 	InstallSnapshot(grpc.ClientStreamingServer[InstallSnapshotRequest, InstallSnapshotResponse]) error
+	GetSnapshotTransferStatus(context.Context, *GetSnapshotTransferStatusRequest) (*GetSnapshotTransferStatusResponse, error)
 	TimeoutNow(context.Context, *TimeoutNowRequest) (*TimeoutNowResponse, error)
 	mustEmbedUnimplementedRaftServiceServer()
 }
@@ -128,6 +141,9 @@ func (UnimplementedRaftServiceServer) AppendEntries(context.Context, *AppendEntr
 }
 func (UnimplementedRaftServiceServer) InstallSnapshot(grpc.ClientStreamingServer[InstallSnapshotRequest, InstallSnapshotResponse]) error {
 	return status.Error(codes.Unimplemented, "method InstallSnapshot not implemented")
+}
+func (UnimplementedRaftServiceServer) GetSnapshotTransferStatus(context.Context, *GetSnapshotTransferStatusRequest) (*GetSnapshotTransferStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetSnapshotTransferStatus not implemented")
 }
 func (UnimplementedRaftServiceServer) TimeoutNow(context.Context, *TimeoutNowRequest) (*TimeoutNowResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method TimeoutNow not implemented")
@@ -214,6 +230,24 @@ func _RaftService_InstallSnapshot_Handler(srv interface{}, stream grpc.ServerStr
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RaftService_InstallSnapshotServer = grpc.ClientStreamingServer[InstallSnapshotRequest, InstallSnapshotResponse]
 
+func _RaftService_GetSnapshotTransferStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetSnapshotTransferStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftServiceServer).GetSnapshotTransferStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftService_GetSnapshotTransferStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftServiceServer).GetSnapshotTransferStatus(ctx, req.(*GetSnapshotTransferStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _RaftService_TimeoutNow_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(TimeoutNowRequest)
 	if err := dec(in); err != nil {
@@ -250,6 +284,10 @@ var RaftService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AppendEntries",
 			Handler:    _RaftService_AppendEntries_Handler,
+		},
+		{
+			MethodName: "GetSnapshotTransferStatus",
+			Handler:    _RaftService_GetSnapshotTransferStatus_Handler,
 		},
 		{
 			MethodName: "TimeoutNow",

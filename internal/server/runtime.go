@@ -270,6 +270,7 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		MaxSendMsgBytes:         peerMaxMsgBytes,
 		SnapshotProgressTimeout: cfg.SnapshotProgressTimeout,
 		SnapshotInstallTimeout:  cfg.SnapshotInstallTimeout,
+		SnapshotStagingDir:      filepath.Join(snapDir, "staging"),
 		Logger:                  opts.Logger,
 	})
 	if err != nil {
