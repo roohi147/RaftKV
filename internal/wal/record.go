@@ -103,9 +103,30 @@ func EncodeRecord(recType RecordType, payload []byte) ([]byte, error) {
 
 	buf := make([]byte, recordHeaderSize+len(payload))
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(payload))) //nolint:gosec // bounded by MaxRecordPayloadSize (64 MiB)
-	binary.LittleEndian.PutUint32(buf[4:8], computeCRC32C(recType, payload))
 	buf[8] = byte(recType)
 	copy(buf[recordHeaderSize:], payload)
+	binary.LittleEndian.PutUint32(buf[4:8], crc32.Checksum(buf[8:], castagnoliTable))
+	return buf, nil
+}
+
+// EncodeEntryRecord serializes a WAL Entry record directly into a single framed
+// byte slice, avoiding intermediate payload copies on large values.
+func EncodeEntryRecord(e Entry) ([]byte, error) {
+	if len(e.Data) > MaxRecordPayloadSize-29 {
+		return nil, fmt.Errorf("%w: entry data too large (%d bytes)", ErrCorruptWAL, len(e.Data))
+	}
+	payloadLen := 29 + len(e.Data)
+	buf := make([]byte, recordHeaderSize+payloadLen)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(payloadLen)) //nolint:gosec // bounded above
+	buf[8] = byte(RecordEntry)
+	p := buf[recordHeaderSize:]
+	binary.LittleEndian.PutUint64(p[0:8], e.Index)
+	binary.LittleEndian.PutUint64(p[8:16], e.Term)
+	p[16] = byte(e.Kind)
+	binary.LittleEndian.PutUint64(p[17:25], uint64(e.TimestampUnixNano)) //nolint:gosec // preserving signed int64 bit pattern
+	binary.LittleEndian.PutUint32(p[25:29], uint32(len(e.Data)))         //nolint:gosec // bounded above
+	copy(p[29:], e.Data)
+	binary.LittleEndian.PutUint32(buf[4:8], crc32.Checksum(buf[8:], castagnoliTable))
 	return buf, nil
 }
 

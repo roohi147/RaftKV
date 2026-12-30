@@ -978,9 +978,17 @@ func (c *Client) connForAddr(addr string) (*grpc.ClientConn, error) {
 	if conn, ok := c.conns[addr]; ok {
 		return conn, nil
 	}
-	opts := make([]grpc.DialOption, 0, 3+len(c.extraOpts))
+	opts := make([]grpc.DialOption, 0, 7+len(c.extraOpts))
 	opts = append(opts,
 		grpc.WithTransportCredentials(c.dialCreds),
+		grpc.WithInitialWindowSize(4<<20),
+		grpc.WithInitialConnWindowSize(8<<20),
+		grpc.WithWriteBufferSize(256<<10),
+		grpc.WithReadBufferSize(256<<10),
+		grpc.WithInitialWindowSize(4<<20),
+		grpc.WithInitialConnWindowSize(8<<20),
+		grpc.WithWriteBufferSize(256<<10),
+		grpc.WithReadBufferSize(256<<10),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(c.maxMessageBytes),
 			grpc.MaxCallSendMsgSize(c.maxMessageBytes),

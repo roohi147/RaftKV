@@ -87,6 +87,7 @@ type Node struct {
 	nextIndex         map[string]uint64
 	matchIndex        map[string]uint64
 	inflight          map[string]int
+	keepaliveInflight map[string]bool
 	snapInflight      map[string]activeSnapTransfer
 	localSnapSaving   bool
 	localSnapReply    chan error
@@ -381,41 +382,42 @@ func NewNode(cfg Config) (*Node, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:             cfg,
-		rng:             rng,
-		role:            RoleFollower,
-		currentTerm:     max(recState.HardState.Term, maxEntryTerm),
-		votedFor:        recState.HardState.VotedFor,
-		commitIndex:     max(recState.HardState.CommitIndex, snapIdx),
-		lastApplied:     snapIdx,
-		lastQueuedApply: snapIdx,
-		snapshotIndex:   snapIdx,
-		snapshotTerm:    snapTerm,
-		latestSnap:      latestSnap,
-		entries:         entries,
-		baseMembers:     baseMembers,
-		members:         cloneMembers(baseMembers),
-		pendingReads:    nil,
-		maxSnapBytes:    snapshot.MaxBodySize,
-		preVotesGranted: make(map[string]bool),
-		votesGranted:    make(map[string]bool),
-		lastPeerAck:     make(map[string]time.Time),
-		appendErrStreak: make(map[string]int),
-		lastAppendWarn:  make(map[string]time.Time),
-		lastSnapWarn:    make(map[string]time.Time),
-		nextIndex:       make(map[string]uint64),
-		matchIndex:      make(map[string]uint64),
-		inflight:        make(map[string]int),
-		snapInflight:    make(map[string]activeSnapTransfer),
-		proposeWaiters:  make(map[uint64]proposeWaiter),
-		inboundCh:       make(chan any, inboundQueueSize),
-		rpcRespCh:       make(chan any, inboundQueueSize),
-		appliedCh:       make(chan uint64, inboundQueueSize),
-		applyNotify:     make(chan struct{}, 1),
-		ctx:             ctx,
-		cancel:          cancel,
-		stopCh:          make(chan struct{}),
-		doneCh:          make(chan struct{}),
+		cfg:               cfg,
+		rng:               rng,
+		role:              RoleFollower,
+		currentTerm:       max(recState.HardState.Term, maxEntryTerm),
+		votedFor:          recState.HardState.VotedFor,
+		commitIndex:       max(recState.HardState.CommitIndex, snapIdx),
+		lastApplied:       snapIdx,
+		lastQueuedApply:   snapIdx,
+		snapshotIndex:     snapIdx,
+		snapshotTerm:      snapTerm,
+		latestSnap:        latestSnap,
+		entries:           entries,
+		baseMembers:       baseMembers,
+		members:           cloneMembers(baseMembers),
+		pendingReads:      nil,
+		maxSnapBytes:      snapshot.MaxBodySize,
+		preVotesGranted:   make(map[string]bool),
+		votesGranted:      make(map[string]bool),
+		lastPeerAck:       make(map[string]time.Time),
+		appendErrStreak:   make(map[string]int),
+		lastAppendWarn:    make(map[string]time.Time),
+		lastSnapWarn:      make(map[string]time.Time),
+		nextIndex:         make(map[string]uint64),
+		matchIndex:        make(map[string]uint64),
+		inflight:          make(map[string]int),
+		keepaliveInflight: make(map[string]bool),
+		snapInflight:      make(map[string]activeSnapTransfer),
+		proposeWaiters:    make(map[uint64]proposeWaiter),
+		inboundCh:         make(chan any, inboundQueueSize),
+		rpcRespCh:         make(chan any, inboundQueueSize),
+		appliedCh:         make(chan uint64, inboundQueueSize),
+		applyNotify:       make(chan struct{}, 1),
+		ctx:               ctx,
+		cancel:            cancel,
+		stopCh:            make(chan struct{}),
+		doneCh:            make(chan struct{}),
 	}
 
 	n.rebuildMembership()
@@ -1042,6 +1044,22 @@ func (n *Node) onElectionTimeout() {
 }
 
 func (n *Node) onHeartbeatTimeout() {
+	// Drain already-buffered peer responses before evaluating CheckQuorum so
+	// Go's random select order cannot ignore just-received acks.
+drain:
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case msg := <-n.rpcRespCh:
+			n.handleRPCResp(msg)
+			if n.failedStop {
+				return
+			}
+		default:
+			break drain
+		}
+	}
 	if n.role != RoleLeader {
 		return
 	}
@@ -1052,6 +1070,8 @@ func (n *Node) onHeartbeatTimeout() {
 			"node_id", n.cfg.ID,
 			"term", n.currentTerm,
 			"role", n.role.String(),
+			"since_leader_ms", n.cfg.Clock.Since(n.becameLeaderAt).Milliseconds(),
+			"peer_ack_ms", n.peerAckSummary(),
 		)
 		n.stepDown(n.currentTerm)
 		return
@@ -1172,6 +1192,7 @@ func (n *Node) becomeLeader() {
 	clear(n.nextIndex)
 	clear(n.matchIndex)
 	clear(n.inflight)
+	clear(n.keepaliveInflight)
 	n.cancelAllSnapshots()
 	clear(n.appendErrStreak)
 	clear(n.lastAppendWarn)
@@ -1214,6 +1235,7 @@ func (n *Node) stepDown(newTerm uint64) {
 	clear(n.preVotesGranted)
 	clear(n.votesGranted)
 	clear(n.inflight)
+	clear(n.keepaliveInflight)
 	n.cancelAllSnapshots()
 	n.heartbeatTimer.Stop()
 	n.resetElectionTimer()
@@ -1477,12 +1499,18 @@ func (n *Node) handleAppendEntriesResp(m aeRespMsg) {
 			if n.inflight[m.peerID] > 0 {
 				n.inflight[m.peerID]--
 			}
+			n.appendErrStreak[m.peerID]++
 			// Roll back optimistic nextIndex on dropped/timed-out batch so it is retried.
+			// When an unconfirmed probe at prevLogIndex > matchIndex fails repeatedly
+			// (e.g., throttled link timing out on prevLogIndex==snapshotIndex), step back
+			// below prevLogIndex so a compacted leader falls back to InstallSnapshot.
 			floor := max(m.prevLogIndex+1, n.matchIndex[m.peerID]+1)
+			if m.prevLogIndex > n.matchIndex[m.peerID] && n.appendErrStreak[m.peerID] >= 2 {
+				floor = max(m.prevLogIndex, n.matchIndex[m.peerID]+1)
+			}
 			if cur := n.nextIndex[m.peerID]; cur > floor {
 				n.nextIndex[m.peerID] = floor
 			}
-			n.appendErrStreak[m.peerID]++
 			if n.appendErrStreak[m.peerID] >= 2 {
 				now := n.cfg.Clock.Now()
 				lastWarn, hasWarned := n.lastAppendWarn[m.peerID]
@@ -1604,18 +1632,24 @@ func (n *Node) replicateToPeer(peerID string, sendHeartbeat bool) {
 		}
 
 		if nextIdx > lastIdx {
-			if !sendHeartbeat {
-				return
+			// When an entry batch or probe is already in-flight on this peer stream,
+			// send at most one lightweight keepalive heartbeat instead of piling up
+			// redundant state-mutating AppendEntries probes behind multi-MB payloads.
+			if sendHeartbeat {
+				if n.inflight[peerID] > 0 {
+					n.sendSnapshotHeartbeatAsync(peerID, n.currentTerm)
+					return
+				}
+				req := &raftkvv1.AppendEntriesRequest{
+					Term:         n.currentTerm,
+					LeaderId:     n.cfg.ID,
+					PrevLogIndex: prevIdx,
+					PrevLogTerm:  prevTerm,
+					LeaderCommit: n.commitIndex,
+				}
+				n.inflight[peerID]++
+				n.sendAppendEntriesAsync(peerID, n.currentTerm, prevIdx, prevIdx, req)
 			}
-			req := &raftkvv1.AppendEntriesRequest{
-				Term:         n.currentTerm,
-				LeaderId:     n.cfg.ID,
-				PrevLogIndex: prevIdx,
-				PrevLogTerm:  prevTerm,
-				LeaderCommit: n.commitIndex,
-			}
-			n.inflight[peerID]++
-			n.sendAppendEntriesAsync(peerID, n.currentTerm, prevIdx, prevIdx, req)
 			return
 		}
 
@@ -1641,6 +1675,9 @@ func (n *Node) replicateToPeer(peerID string, sendHeartbeat bool) {
 		if prevIdx > n.matchIndex[peerID] {
 			return
 		}
+	}
+	if sendHeartbeat {
+		n.sendSnapshotHeartbeatAsync(peerID, n.currentTerm)
 	}
 }
 
@@ -1959,6 +1996,24 @@ func (n *Node) hasActiveQuorum() bool {
 		}
 	}
 	return active >= n.quorum()
+}
+
+func (n *Node) peerAckSummary() string {
+	var out string
+	for _, m := range n.members {
+		if m.Role != snapshot.MemberVoter || m.ID == n.cfg.ID {
+			continue
+		}
+		if out != "" {
+			out += ","
+		}
+		if ack, ok := n.lastPeerAck[m.ID]; ok {
+			out += fmt.Sprintf("%s:%dms(inf=%d)", m.ID, n.cfg.Clock.Since(ack).Milliseconds(), n.inflight[m.ID])
+		} else {
+			out += fmt.Sprintf("%s:never(inf=%d)", m.ID, n.inflight[m.ID])
+		}
+	}
+	return out
 }
 
 func (n *Node) isLogUpToDate(candLastIdx, candLastTerm uint64) bool {
@@ -2542,6 +2597,10 @@ func (n *Node) sendInstallSnapshotAsync(ctx context.Context, cancel context.Canc
 }
 
 func (n *Node) sendSnapshotHeartbeatAsync(peerID string, reqTerm uint64) {
+	if n.keepaliveInflight[peerID] {
+		return
+	}
+	n.keepaliveInflight[peerID] = true
 	lastIdx, lastTerm := n.lastLogIndexAndTerm()
 	req := &raftkvv1.AppendEntriesRequest{
 		Term:         reqTerm,
@@ -2570,6 +2629,9 @@ func (n *Node) sendSnapshotHeartbeatAsync(peerID string, reqTerm uint64) {
 }
 
 func (n *Node) handleSnapshotHeartbeatResp(m snapshotHeartbeatRespMsg) {
+	if n.role == RoleLeader && m.reqTerm == n.currentTerm {
+		delete(n.keepaliveInflight, m.peerID)
+	}
 	if m.err != nil {
 		return
 	}

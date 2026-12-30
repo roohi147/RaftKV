@@ -2777,3 +2777,132 @@ func TestSnapshotCrashRecoveryAllStages(t *testing.T) {
 		require.Empty(t, n2.entries, "conflicting Term 1 entries after Term 2 snapshot must be discarded on recovery")
 	})
 }
+
+type timeoutEmptyAppendToPeer struct {
+	transport.Transport
+	target string
+}
+
+func (w *timeoutEmptyAppendToPeer) SendAppendEntries(ctx context.Context, peerID string, req *raftkvv1.AppendEntriesRequest) (*raftkvv1.AppendEntriesResponse, error) {
+	if peerID == w.target && len(req.GetEntries()) == 0 {
+		return nil, context.DeadlineExceeded
+	}
+	return w.Transport.SendAppendEntries(ctx, peerID, req)
+}
+
+func TestUnconfirmedAppendTimeoutFallsBackToInstallSnapshot(t *testing.T) {
+	t.Parallel()
+	seed := testSeed(t)
+	ids := []string{"n1", "n2", "n3"}
+	members := []snapshot.Member{
+		{ID: "n1", RaftAddr: "n1", Role: snapshot.MemberVoter},
+		{ID: "n2", RaftAddr: "n2", Role: snapshot.MemberVoter},
+		{ID: "n3", RaftAddr: "n3", Role: snapshot.MemberVoter},
+	}
+
+	net := transport.NewSimNet(seed, nil)
+	defer net.Close()
+
+	stores := make(map[string]*MemStorage, 3)
+	fwds := make(map[string]*lateHandler, 3)
+	nodes := make(map[string]*Node, 3)
+	for i, id := range ids {
+		stores[id] = NewMemStorage()
+		fwds[id] = &lateHandler{}
+		baseTr := net.Register(id, fwds[id])
+		for _, p := range ids {
+			if p != id {
+				baseTr.AddPeer(p, p)
+			}
+		}
+		var tr transport.Transport = baseTr
+		if id != "n3" {
+			tr = &timeoutEmptyAppendToPeer{Transport: baseTr, target: "n3"}
+		}
+		n, err := NewNode(Config{
+			ID:                 id,
+			Peers:              members,
+			HeartbeatInterval:  25 * time.Millisecond,
+			ElectionTimeoutMin: 150 * time.Millisecond,
+			ElectionTimeoutMax: 300 * time.Millisecond,
+			RPCTimeout:         50 * time.Millisecond,
+			AppendTimeout:      100 * time.Millisecond,
+			Seed:               seed + int64(i+1)*19,
+			Clock:              clock.NewReal(),
+			Transport:          tr,
+			Storage:            stores[id],
+		})
+		require.NoError(t, err)
+		fwds[id].set(n)
+		nodes[id] = n
+	}
+
+	// Isolate n3 until quorum commits & compacts so entries 1..7 cannot slip into n3.inboundCh.
+	net.Isolate("n3")
+
+	nodes["n1"].Start()
+	nodes["n2"].Start()
+	nodes["n3"].Start()
+	defer nodes["n1"].Stop()
+	defer nodes["n2"].Stop()
+	defer nodes["n3"].Stop()
+
+	var leaderID string
+	require.Eventually(t, func() bool {
+		for _, id := range []string{"n1", "n2"} {
+			st, err := nodes[id].Status(context.Background())
+			if err == nil && st.Role == RoleLeader {
+				leaderID = id
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 15*time.Millisecond)
+
+	var snapIdx uint64
+	for i := range 5 {
+		idx, _, err := nodes[leaderID].Propose(context.Background(), wal.EntryNormal, []byte(fmt.Sprintf("item-%d", i)))
+		require.NoError(t, err)
+		snapIdx = idx
+	}
+	other := "n2"
+	if leaderID == "n2" {
+		other = "n1"
+	}
+	require.Eventually(t, func() bool {
+		st, err := nodes[other].Status(context.Background())
+		return err == nil && st.CommitIndex >= snapIdx
+	}, 3*time.Second, 15*time.Millisecond)
+	require.NoError(t, nodes[leaderID].Snapshot(context.Background(), snapIdx, []byte("compacted-state")))
+	require.NoError(t, nodes[other].Snapshot(context.Background(), snapIdx, []byte("compacted-state")))
+
+	// Transfer leadership so the new leader initializes nextIndex[n3] = lastIdx + 1
+	// where lastIdx == snapshotIndex + 1 (just the new NoOp, or snapshot at NoOp).
+	// Also compact the new NoOp on other so nextIdx == snapshotIndex + 1 and only empty
+	// heartbeats can be sent to n3!
+	_, xferErr := nodes[leaderID].TransferLeadership(context.Background(), other)
+	require.NoError(t, xferErr)
+	var newLeaderSnap uint64
+	require.Eventually(t, func() bool {
+		st, err := nodes[other].Status(context.Background())
+		if err == nil && st.Role == RoleLeader {
+			newLeaderSnap = st.LastLogIndex
+			return true
+		}
+		return false
+	}, 3*time.Second, 15*time.Millisecond)
+	require.Eventually(t, func() bool {
+		st, err := nodes[other].Status(context.Background())
+		return err == nil && st.CommitIndex >= newLeaderSnap
+	}, 3*time.Second, 15*time.Millisecond)
+	require.NoError(t, nodes[other].Snapshot(context.Background(), newLeaderSnap, []byte("compacted-state")))
+
+	// Heal network: n3 has empty log, and every empty AppendEntries(prevLogIndex=snapshotIndex)
+	// times out, so leader must step back nextIndex below snapshotIndex and install the snapshot.
+	net.Heal()
+
+	require.Eventually(t, func() bool {
+		st, err := nodes["n3"].Status(context.Background())
+		return err == nil && st.SnapshotIndex >= newLeaderSnap
+	}, 3*time.Second, 20*time.Millisecond, "leader failed to fall back from timed-out unconfirmed AppendEntries to InstallSnapshot")
+}

@@ -136,7 +136,12 @@ func (g *GRPCTransport) Start() error {
 		return fmt.Errorf("transport: listen %s: %w", g.opts.ListenAddr, err)
 	}
 
-	var srvOpts []grpc.ServerOption
+	srvOpts := []grpc.ServerOption{
+		grpc.InitialWindowSize(4 << 20),
+		grpc.InitialConnWindowSize(8 << 20),
+		grpc.WriteBufferSize(256 << 10),
+		grpc.ReadBufferSize(256 << 10),
+	}
 	if g.opts.ServerCreds != nil {
 		srvOpts = append(srvOpts, grpc.Creds(g.opts.ServerCreds))
 	}
@@ -275,7 +280,13 @@ func (g *GRPCTransport) getClient(peerID string) (raftkvv1.RaftServiceClient, er
 	if creds == nil {
 		creds = insecure.NewCredentials()
 	}
-	dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	dialOpts := []grpc.DialOption{
+		grpc.WithTransportCredentials(creds),
+		grpc.WithInitialWindowSize(4 << 20),
+		grpc.WithInitialConnWindowSize(8 << 20),
+		grpc.WithWriteBufferSize(256 << 10),
+		grpc.WithReadBufferSize(256 << 10),
+	}
 	var callOpts []grpc.CallOption
 	if g.opts.MaxRecvMsgBytes > 0 {
 		callOpts = append(callOpts, grpc.MaxCallRecvMsgSize(g.opts.MaxRecvMsgBytes))

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/server"
@@ -26,12 +28,13 @@ func buildLargeTestCluster(t *testing.T, maxKeyBytes, maxValueBytes int) *testCl
 	adminAddrs := make(map[string]string, n)
 	peers := make([]string, n)
 
+	reserved := reserveLocalAddrs(t, n*2)
 	for i := range n {
 		id := fmt.Sprintf("n%d", i+1)
 		ids[i] = id
-		raftAddrs[id] = freeLocalAddr(t)
-		clientAddrs[id] = freeLocalAddr(t)
-		adminAddrs[id] = freeLocalAddr(t)
+		raftAddrs[id] = reserved[i*2]
+		clientAddrs[id] = reserved[i*2+1]
+		adminAddrs[id] = "127.0.0.1:0"
 		peers[i] = fmt.Sprintf("%s=%s", id, raftAddrs[id])
 	}
 
@@ -58,16 +61,16 @@ func (c *testCluster) startNodeWithLimits(id string, maxKeyBytes, maxValueBytes 
 	cfg.NodeID = id
 	cfg.RaftAddr = c.raftAddrs[id]
 	cfg.ClientAddr = c.clientAddrs[id]
-	cfg.AdminAddr = c.adminAddrs[id]
+	cfg.AdminAddr = "127.0.0.1:0"
 	cfg.Peers = c.peers
 	cfg.DataDir = filepath.Join(c.rootDir, id)
 	cfg.Bootstrap = true
-	cfg.HeartbeatInterval = 40 * time.Millisecond
-	cfg.ElectionTimeoutMin = 220 * time.Millisecond
-	cfg.ElectionTimeoutMax = 440 * time.Millisecond
+	cfg.HeartbeatInterval = config.DefaultHeartbeatInterval
+	cfg.ElectionTimeoutMin = config.DefaultElectionTimeoutMin
+	cfg.ElectionTimeoutMax = config.DefaultElectionTimeoutMax
 	cfg.SnapshotThreshold = 10000
 	cfg.WALSegmentSize = 64 * 1024 * 1024
-	cfg.Fsync = "batch"
+	cfg.Fsync = "always"
 	cfg.MaxAppendEntries = 512
 	cfg.MaxInflightAppends = 16
 	cfg.MaxKeyBytes = maxKeyBytes
@@ -85,6 +88,7 @@ func (c *testCluster) startNodeWithLimits(id string, maxKeyBytes, maxValueBytes 
 	require.NoError(c.t, err)
 	require.NoError(c.t, rt.Start())
 	c.nodes[id] = rt
+	c.adminAddrs[id] = rt.AdminAddr()
 
 	c.t.Cleanup(func() {
 		if node, ok := c.nodes[id]; ok && node != nil {
@@ -297,5 +301,120 @@ func TestConcurrent1MBWrites12Clients(t *testing.T) {
 			}
 			return true
 		}, 10*time.Second, 25*time.Millisecond, "node %s did not converge on 12x 1 MB writes", id)
+	}
+}
+
+func TestLargeRequestBoundsExactBelowAndAboveLimit(t *testing.T) {
+	const maxKey = 256
+	const maxVal = 512 * 1024 // 512 KiB
+	c := buildLargeTestCluster(t, maxKey, maxVal)
+	leaderID, _ := c.waitLeader()
+	seeds := []string{c.clientAddrs[leaderID], c.clientAddrs["n1"], c.clientAddrs["n2"], c.clientAddrs["n3"]}
+
+	cl, err := client.New(client.Options{Addrs: seeds, RPCTimeout: 8 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cl.Close()) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Just below limits.
+	kBelow := string(bytes.Repeat([]byte("b"), maxKey-1))
+	vBelow := bytes.Repeat([]byte("v"), maxVal-1)
+	_, err = cl.Put(ctx, kBelow, vBelow)
+	require.NoError(t, err)
+	got, ok, err := cl.Get(ctx, kBelow)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, got, maxVal-1)
+
+	// Exact limits on both Put and CAS.
+	kExact := string(bytes.Repeat([]byte("e"), maxKey))
+	vExact1 := bytes.Repeat([]byte("1"), maxVal)
+	vExact2 := bytes.Repeat([]byte("2"), maxVal)
+	_, err = cl.Put(ctx, kExact, vExact1)
+	require.NoError(t, err)
+	casRes, err := cl.CompareAndSwap(ctx, kExact, vExact1, true, vExact2)
+	require.NoError(t, err)
+	require.True(t, casRes.Swapped)
+
+	// Exceeding limits must reject with InvalidArgument without corrupting exact entry.
+	_, err = cl.Put(ctx, string(bytes.Repeat([]byte("x"), maxKey+1)), []byte("ok"))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	_, err = cl.Put(ctx, "oversized-val", bytes.Repeat([]byte("y"), maxVal+1))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	_, err = cl.CompareAndSwap(ctx, kExact, bytes.Repeat([]byte("y"), maxVal+1), true, vExact1)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	_, err = cl.CompareAndSwap(ctx, kExact, vExact2, true, bytes.Repeat([]byte("y"), maxVal+1))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	gotExact, ok, err := cl.Get(ctx, kExact)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, vExact2, gotExact)
+}
+
+func TestLargeRequestLeaderFailoverAndFollowerRestart(t *testing.T) {
+	c := buildLargeTestCluster(t, config.DefaultMaxKeyBytes, config.DefaultMaxValueBytes)
+	leaderID, _ := c.waitLeader()
+	seeds := []string{c.clientAddrs["n1"], c.clientAddrs["n2"], c.clientAddrs["n3"]}
+
+	cl, err := client.New(client.Options{
+		Addrs:       seeds,
+		BaseBackoff: 30 * time.Millisecond,
+		MaxBackoff:  300 * time.Millisecond,
+		MaxAttempts: 15,
+		RPCTimeout:  8 * time.Second,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cl.Close()) })
+
+	var follower string
+	for _, id := range c.ids {
+		if id != leaderID {
+			follower = id
+			break
+		}
+	}
+
+	// Stop one follower while writing 6 x 512 KiB entries (~3 MiB) to remaining quorum,
+	// then kill/stop current leader mid-sequence and restart follower.
+	c.stopNode(follower)
+	val := bytes.Repeat([]byte("L"), 512*1024)
+	for i := range 6 {
+		if i == 3 {
+			c.stopNode(leaderID)
+			c.startNodeWithLimits(follower, config.DefaultMaxKeyBytes, config.DefaultMaxValueBytes)
+			c.waitLeader()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		payload := make([]byte, len(val))
+		copy(payload, val)
+		payload[0] = byte('A' + i)
+		_, putErr := cl.Put(ctx, fmt.Sprintf("failover-big-%d", i), payload)
+		cancel()
+		require.NoError(t, putErr)
+	}
+
+	// Restart killed former leader and verify full convergence across all 3 nodes.
+	c.startNodeWithLimits(leaderID, config.DefaultMaxKeyBytes, config.DefaultMaxValueBytes)
+	curLeader, _ := c.waitLeader()
+	stLeader, err := c.nodes[curLeader].RaftNode().Status(context.Background())
+	require.NoError(t, err)
+
+	for _, id := range c.ids {
+		require.Eventually(t, func() bool {
+			st, stErr := c.nodes[id].RaftNode().Status(context.Background())
+			if stErr != nil || st.LastApplied < stLeader.CommitIndex {
+				return false
+			}
+			for i := range 6 {
+				v, ok := c.nodes[id].Store().Get(fmt.Sprintf("failover-big-%d", i))
+				if !ok || len(v) != len(val) || v[0] != byte('A'+i) {
+					return false
+				}
+			}
+			return true
+		}, 15*time.Second, 50*time.Millisecond, "node %s failed convergence after large failover+restart", id)
 	}
 }

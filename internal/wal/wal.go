@@ -275,11 +275,7 @@ func (w *WAL) AppendEntries(entries []Entry) error {
 
 	frames := make([][]byte, len(entries))
 	for i, e := range entries {
-		payload, err := MarshalEntry(e)
-		if err != nil {
-			return err
-		}
-		frame, err := EncodeRecord(RecordEntry, payload)
+		frame, err := EncodeEntryRecord(e)
 		if err != nil {
 			return err
 		}

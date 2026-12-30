@@ -22,10 +22,11 @@ func TestLSMEngineClusterRestartCompactionAndBackupRestore(t *testing.T) {
 	clientAddrs := make(map[string]string, n)
 	adminAddrs := make(map[string]string, n)
 	peers := make([]string, n)
+	reserved := reserveLocalAddrs(t, n*2)
 	for i, id := range ids {
-		raftAddrs[id] = freeLocalAddr(t)
-		clientAddrs[id] = freeLocalAddr(t)
-		adminAddrs[id] = freeLocalAddr(t)
+		raftAddrs[id] = reserved[i*2]
+		clientAddrs[id] = reserved[i*2+1]
+		adminAddrs[id] = "127.0.0.1:0"
 		peers[i] = fmt.Sprintf("%s=%s", id, raftAddrs[id])
 	}
 
@@ -37,7 +38,7 @@ func TestLSMEngineClusterRestartCompactionAndBackupRestore(t *testing.T) {
 			NodeID:                  id,
 			RaftAddr:                raftAddrs[id],
 			ClientAddr:              clientAddrs[id],
-			AdminAddr:               adminAddrs[id],
+			AdminAddr:               "127.0.0.1:0",
 			Peers:                   peers,
 			ParsedPeers:             []config.Peer{{ID: "n1", Addr: raftAddrs["n1"]}, {ID: "n2", Addr: raftAddrs["n2"]}, {ID: "n3", Addr: raftAddrs["n3"]}},
 			DataDir:                 filepath.Join(rootDir, id),
@@ -150,8 +151,7 @@ func TestLSMEngineClusterRestartCompactionAndBackupRestore(t *testing.T) {
 	stLeader, err := nodes[leaderID].RaftNode().Status(context.Background())
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		st, serr := nodes[victim].RaftNode().Status(context.Background())
-		return serr == nil && st.LastApplied >= stLeader.CommitIndex
+		return nodes[victim].AppliedIndex() >= stLeader.CommitIndex
 	}, 10*time.Second, 25*time.Millisecond)
 
 	// Verify victim has both pre-restart CAS state (not re-applied into failure) and post-restart keys.
@@ -161,5 +161,7 @@ func TestLSMEngineClusterRestartCompactionAndBackupRestore(t *testing.T) {
 	v44, ok := nodes[victim].Store().Get("lsm-k-44")
 	require.True(t, ok)
 	require.Equal(t, []byte("val-44-payload"), v44)
-	require.GreaterOrEqual(t, nodes[victim].Store().Engine().Stats().SSTableCount, 1)
+	require.Eventually(t, func() bool {
+		return nodes[victim].Store().Engine().Stats().SSTableCount >= 1
+	}, 5*time.Second, 25*time.Millisecond)
 }

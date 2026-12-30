@@ -404,6 +404,10 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 	extraOpts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(clientMaxMsgBytes),
 		grpc.MaxSendMsgSize(clientMaxMsgBytes),
+		grpc.InitialWindowSize(4 << 20),
+		grpc.InitialConnWindowSize(8 << 20),
+		grpc.WriteBufferSize(256 << 10),
+		grpc.ReadBufferSize(256 << 10),
 	}
 	if opts.ClientServerCreds != nil {
 		extraOpts = append(extraOpts, grpc.Creds(opts.ClientServerCreds))
@@ -751,6 +755,13 @@ func (rt *NodeRuntime) Store() *kv.Store {
 // RaftNode returns the underlying Raft node.
 func (rt *NodeRuntime) RaftNode() *raft.Node {
 	return rt.raftNode
+}
+
+// AppliedIndex returns the highest Raft log index applied to the KV state machine.
+func (rt *NodeRuntime) AppliedIndex() uint64 {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.appliedIdx
 }
 
 func (rt *NodeRuntime) stateForLog() (uint64, string) {

@@ -26,13 +26,25 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
+func reserveLocalAddrs(t *testing.T, count int) []string {
+	t.Helper()
+	listeners := make([]net.Listener, 0, count)
+	addrs := make([]string, 0, count)
+	for range count {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		listeners = append(listeners, lis)
+		addrs = append(addrs, lis.Addr().String())
+	}
+	for _, lis := range listeners {
+		require.NoError(t, lis.Close())
+	}
+	return addrs
+}
+
 func freeLocalAddr(t *testing.T) string {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
-	return addr
+	return reserveLocalAddrs(t, 1)[0]
 }
 
 type testCluster struct {
@@ -56,12 +68,13 @@ func startLocalCluster(t *testing.T) *testCluster {
 	adminAddrs := make(map[string]string, n)
 	peers := make([]string, n)
 
+	reserved := reserveLocalAddrs(t, n*2)
 	for i := range n {
 		id := fmt.Sprintf("n%d", i+1)
 		ids[i] = id
-		raftAddrs[id] = freeLocalAddr(t)
-		clientAddrs[id] = freeLocalAddr(t)
-		adminAddrs[id] = freeLocalAddr(t)
+		raftAddrs[id] = reserved[i*2]
+		clientAddrs[id] = reserved[i*2+1]
+		adminAddrs[id] = "127.0.0.1:0"
 		peers[i] = fmt.Sprintf("%s=%s", id, raftAddrs[id])
 	}
 
@@ -88,7 +101,7 @@ func (c *testCluster) startNode(id string) {
 		NodeID:                  id,
 		RaftAddr:                c.raftAddrs[id],
 		ClientAddr:              c.clientAddrs[id],
-		AdminAddr:               c.adminAddrs[id],
+		AdminAddr:               "127.0.0.1:0",
 		Peers:                   c.peers,
 		DataDir:                 filepath.Join(c.rootDir, id),
 		Bootstrap:               true,
@@ -123,6 +136,7 @@ func (c *testCluster) startNode(id string) {
 	require.NoError(c.t, err)
 	require.NoError(c.t, rt.Start())
 	c.nodes[id] = rt
+	c.adminAddrs[id] = rt.AdminAddr()
 
 	c.t.Cleanup(func() {
 		if node, ok := c.nodes[id]; ok && node != nil {
