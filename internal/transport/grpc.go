@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -286,6 +287,15 @@ func (g *GRPCTransport) getClient(peerID string) (raftkvv1.RaftServiceClient, er
 		grpc.WithInitialConnWindowSize(8 << 20),
 		grpc.WithWriteBufferSize(256 << 10),
 		grpc.WithReadBufferSize(256 << 10),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  50 * time.Millisecond,
+				Multiplier: 1.5,
+				Jitter:     0.2,
+				MaxDelay:   1 * time.Second,
+			},
+			MinConnectTimeout: 500 * time.Millisecond,
+		}),
 	}
 	var callOpts []grpc.CallOption
 	if g.opts.MaxRecvMsgBytes > 0 {

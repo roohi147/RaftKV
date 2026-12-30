@@ -70,6 +70,9 @@ for _ in $(seq 1 60); do
 done
 if [ "${READY}" -ne 1 ]; then
   printf "${RED}[FAIL]${NC} Initial cluster failed readiness check!\n"
+  curl -sS http://127.0.0.1:19201/readyz || true
+  echo ""
+  tail -n 20 "${WORK_DIR}/n1.log" || true
   exit 1
 fi
 
@@ -158,6 +161,9 @@ for _ in $(seq 1 60); do
 done
 if [ "${REJOIN_READY}" -ne 1 ]; then
   printf "${RED}[FAIL]${NC} Restarted node ${LEADER_ID} failed readiness check!\n"
+  curl -sS "http://127.0.0.1:1920${LEADER_NUM}/readyz" || true
+  echo ""
+  tail -n 30 "${WORK_DIR}/n${LEADER_NUM}.log" || true
   exit 1
 fi
 
