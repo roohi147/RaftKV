@@ -15,8 +15,18 @@ kill -KILL "${LEADER_PID}"
 wait "${LEADER_PID}" 2>/dev/null || true
 rm -f "$(pid_file "${OLD_LEADER_NUM}")"
 
+for _ in $(seq 1 30); do
+  if ! kill -0 "${LEADER_PID}" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+
 if kill -0 "${LEADER_PID}" 2>/dev/null; then
-  fail "Leader ${OLD_LEADER_ID} (PID=${LEADER_PID}) is still running after SIGKILL"
+  proc_state="$(awk '{print $3}' "/proc/${LEADER_PID}/stat" 2>/dev/null || true)"
+  if [ "${proc_state}" != "Z" ]; then
+    fail "Leader ${OLD_LEADER_ID} (PID=${LEADER_PID}) is still running after SIGKILL (state=${proc_state:-unknown})"
+  fi
 fi
 
 pass "Leader ${OLD_LEADER_ID} terminated via SIGKILL"
