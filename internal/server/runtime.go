@@ -24,6 +24,7 @@ import (
 	"github.com/roohi147/raftkv/internal/metrics"
 	"github.com/roohi147/raftkv/internal/raft"
 	"github.com/roohi147/raftkv/internal/snapshot"
+	"github.com/roohi147/raftkv/internal/storage"
 	"github.com/roohi147/raftkv/internal/transport"
 	"github.com/roohi147/raftkv/internal/wal"
 )
@@ -96,6 +97,7 @@ type NodeRuntime struct {
 	cachedTerm atomic.Uint64
 	cachedRole atomic.Value // string
 	stopping   atomic.Bool
+	storageErr atomic.Pointer[error]
 
 	applyStopCh chan struct{}
 	wg          sync.WaitGroup
@@ -141,22 +143,57 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		return nil, fmt.Errorf("server: open wal: %w", err)
 	}
 
+	var kvStore *kv.Store
 	cleanupOnErr := func() {
+		if kvStore != nil {
+			if storeCloseErr := kvStore.Close(); storeCloseErr != nil {
+				opts.Logger.Error("server: close kv store after init error", "err", storeCloseErr)
+			}
+		}
 		if closeErr := w.Close(); closeErr != nil {
 			opts.Logger.Error("server: close wal after init error", "err", closeErr)
 		}
 	}
 
-	kvStore := kv.NewStore()
+	var (
+		eng    storage.Engine
+		engErr error
+	)
+	if cfg.StorageEngine == "lsm" {
+		eng, engErr = storage.OpenLSM(storage.LSMOptions{
+			Dir:               filepath.Join(cfg.DataDir, "engine"),
+			MemtableBytes:     cfg.LSMMemtableBytes,
+			CompactionTrigger: cfg.LSMCompactionTrigger,
+			BloomFPRate:       cfg.LSMBloomFPRate,
+			SyncWAL:           cfg.LSMSyncWAL,
+			Logger:            opts.Logger,
+		})
+	} else {
+		eng = storage.NewMemoryEngine()
+	}
+	if engErr != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("server: open storage engine: %w", engErr)
+	}
+	kvStore, err = kv.NewStoreWithEngine(eng)
+	if err != nil {
+		_ = eng.Close()
+		cleanupOnErr()
+		return nil, fmt.Errorf("server: init kv store: %w", err)
+	}
+
 	var snapIdx, snapTerm uint64
+	persistedIdx, _ := kvStore.PersistedApplied()
 	latestSnap, snapErr := snapStore.LoadLatest()
 	if snapErr == nil {
-		if resErr := kvStore.Restore(latestSnap.Body); resErr != nil {
-			cleanupOnErr()
-			return nil, fmt.Errorf("server: restore snapshot state: %w", resErr)
-		}
 		snapIdx = latestSnap.Header.Index
 		snapTerm = latestSnap.Header.Term
+		if latestSnap.Header.Index > persistedIdx {
+			if resErr := kvStore.RestoreAt(latestSnap.Header.Index, latestSnap.Header.Term, latestSnap.Body); resErr != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("server: restore snapshot state: %w", resErr)
+			}
+		}
 	} else if !errors.Is(snapErr, snapshot.ErrNotFound) {
 		cleanupOnErr()
 		return nil, fmt.Errorf("server: load latest snapshot: %w", snapErr)
@@ -165,7 +202,9 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 	hasExistingState := snapIdx > 0 || len(recState.Entries) > 0 || recState.HasHardState
 	joinAsLearner := !cfg.Bootstrap && !hasExistingState && cfg.RestoreFile == ""
 	members, peerAddrs := buildClusterMembers(cfg, joinAsLearner)
-	kvStore.SetMembership(members)
+	if len(kvStore.Membership()) == 0 {
+		kvStore.SetMembership(members)
+	}
 
 	walStorage, err := raft.NewWALStorage(w, recState, snapStore)
 	if err != nil {
@@ -425,6 +464,11 @@ func (rt *NodeRuntime) Stop(ctx context.Context) error {
 	if err := rt.walStore.Close(); err != nil {
 		errs = append(errs, err)
 	}
+	if rt.store != nil {
+		if err := rt.store.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -478,6 +522,9 @@ func (rt *NodeRuntime) checkReady() (bool, string) {
 	}
 	if fatalErr := rt.raftNode.FatalError(); fatalErr != nil {
 		return false, fatalErr.Error()
+	}
+	if sErrPtr := rt.storageErr.Load(); sErrPtr != nil {
+		return false, (*sErrPtr).Error()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -609,7 +656,7 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 			rt.applyExecMu.Unlock()
 			return
 		}
-		err := rt.store.Restore(msg.Snapshot.Body)
+		err := rt.store.RestoreAt(msg.Snapshot.Header.Index, msg.Snapshot.Header.Term, msg.Snapshot.Body)
 		if err != nil {
 			rt.applyExecMu.Unlock()
 			rt.logger.Error("server: failed to apply incoming snapshot", "index", msg.Snapshot.Header.Index, "err", err)
@@ -638,24 +685,48 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 	}
 	rt.cachedTerm.Store(msg.CommandTerm)
 
-	var res kv.ApplyResult
+	var (
+		res      kv.ApplyResult
+		applyErr error
+	)
 	// Hold applyExecMu until appliedIdx/appliedTerm (and any periodic snapshot capture)
 	// finish updating under mu, preventing any gap between store mutation and appliedIdx.
 	rt.applyExecMu.Lock()
-	if msg.CommandKind == wal.EntryNormal && len(msg.Command) > 0 {
+	persistedIdx, _ := rt.store.PersistedApplied()
+	if msg.CommandIndex <= persistedIdx {
+		// Engine already persisted this Raft index (and its dedup update) prior to crash.
+		res = kv.ApplyResult{ErrCode: kv.ErrCodeOK}
+	} else if msg.CommandKind == wal.EntryNormal && len(msg.Command) > 0 {
 		cmd, err := kv.DecodeCommand(msg.Command)
 		if err != nil {
 			rt.logger.Error("server: decode committed command failed", "index", msg.CommandIndex, "err", err)
 			res = kv.ApplyResult{ErrCode: kv.ErrCodeInvalidArg}
 		} else {
-			res = rt.store.Apply(cmd)
+			res, applyErr = rt.store.ApplyAt(msg.CommandIndex, msg.CommandTerm, cmd)
 		}
 	} else if msg.CommandKind == wal.EntryConfigChange {
+		var updatedMembers []snapshot.Member
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		if st, stErr := rt.raftNode.Status(ctx); stErr == nil {
-			rt.store.SetMembership(st.Members)
+			updatedMembers = st.Members
 		}
 		cancel()
+		applyErr = rt.store.RecordApplied(msg.CommandIndex, msg.CommandTerm, updatedMembers)
+	} else {
+		applyErr = rt.store.RecordApplied(msg.CommandIndex, msg.CommandTerm, nil)
+	}
+
+	if applyErr != nil {
+		rt.storageErr.Store(&applyErr)
+		rt.mu.Lock()
+		if w, ok := rt.applyWaiters[msg.CommandIndex]; ok {
+			delete(rt.applyWaiters, msg.CommandIndex)
+			w.ch <- applyOutcome{err: status.Error(codes.DataLoss, applyErr.Error())}
+		}
+		rt.mu.Unlock()
+		rt.applyExecMu.Unlock()
+		rt.logger.Error("server: persistent storage apply failed", "index", msg.CommandIndex, "err", applyErr)
+		return
 	}
 
 	rt.mu.Lock()

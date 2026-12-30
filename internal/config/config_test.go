@@ -265,3 +265,66 @@ raft_append_timeout: 3s
 	require.Equal(t, 15*time.Second, cfgSnap.SnapshotProgressTimeout)
 	require.Equal(t, 90*time.Second, cfgSnap.SnapshotInstallTimeout)
 }
+
+func TestConfigStorageEngineSettings(t *testing.T) {
+	t.Parallel()
+
+	cfgDef, err := Load([]string{"--node-id", "n1", "--insecure-dev"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, DefaultStorageEngine, cfgDef.StorageEngine)
+	require.Equal(t, DefaultLSMMemtableBytes, cfgDef.LSMMemtableBytes)
+	require.Equal(t, DefaultLSMCompactionTrigger, cfgDef.LSMCompactionTrigger)
+	require.InDelta(t, DefaultLSMBloomFPRate, cfgDef.LSMBloomFPRate, 1e-9)
+	require.Equal(t, DefaultLSMSyncWAL, cfgDef.LSMSyncWAL)
+
+	yamlPath := filepath.Join(t.TempDir(), "lsm.yaml")
+	require.NoError(t, os.WriteFile(yamlPath, []byte(`
+node_id: n1
+storage_engine: lsm
+lsm_memtable_bytes: 1048576
+lsm_compaction_trigger: 3
+lsm_bloom_fp_rate: 0.02
+lsm_sync_wal: false
+`), 0o600))
+
+	cfgEnv, err := Load(
+		[]string{"--config", yamlPath, "--insecure-dev"},
+		func(k string) string {
+			if k == "RAFTKV_LSM_MEMTABLE_BYTES" {
+				return "2097152"
+			}
+			if k == "RAFTKV_LSM_SYNC_WAL" {
+				return "true"
+			}
+			return ""
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, "lsm", cfgEnv.StorageEngine)
+	require.Equal(t, int64(2097152), cfgEnv.LSMMemtableBytes)
+	require.Equal(t, 3, cfgEnv.LSMCompactionTrigger)
+	require.InDelta(t, 0.02, cfgEnv.LSMBloomFPRate, 1e-9)
+	require.True(t, cfgEnv.LSMSyncWAL)
+
+	cfgFlag, err := Load(
+		[]string{"--config", yamlPath, "--insecure-dev", "--storage-engine", "memory", "--lsm-compaction-trigger", "6"},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, "memory", cfgFlag.StorageEngine)
+	require.Equal(t, 6, cfgFlag.LSMCompactionTrigger)
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--node-id", "n1", "--insecure-dev", "--storage-engine", "rocks"}, "invalid storage_engine"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--storage-engine", "lsm", "--lsm-memtable-bytes", "0"}, "lsm_memtable_bytes must be > 0"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--storage-engine", "lsm", "--lsm-compaction-trigger", "0"}, "lsm_compaction_trigger must be > 0"},
+		{[]string{"--node-id", "n1", "--insecure-dev", "--storage-engine", "lsm", "--lsm-bloom-fp-rate", "1.0"}, "lsm_bloom_fp_rate must be in (0, 1)"},
+	} {
+		_, lerr := Load(tc.args, nil)
+		require.Error(t, lerr)
+		require.Contains(t, lerr.Error(), tc.want)
+	}
+}

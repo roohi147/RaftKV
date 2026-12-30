@@ -14,6 +14,7 @@ import (
 
 	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
 	"github.com/roohi147/raftkv/internal/snapshot"
+	"github.com/roohi147/raftkv/internal/storage"
 )
 
 const (
@@ -23,6 +24,10 @@ const (
 
 	snapshotBodyMagic = "KVSM"
 	snapshotBodyVer   = uint16(1)
+
+	sysAppliedKey    = "__raft/applied"
+	sysMembershipKey = "__raft/membership"
+	sysDedupPrefix   = "__raft/dedup/"
 )
 
 var (
@@ -133,40 +138,127 @@ func (h *dedupMinHeap) Pop() any {
 	return item
 }
 
-// Store is the deterministic in-memory KV state machine with client-session
-// deduplication and snapshot serialization.
+// Store is the deterministic KV state machine with pluggable storage.Engine
+// persistence, client-session deduplication, and snapshot serialization.
 type Store struct {
-	mu         sync.RWMutex
-	data       map[string][]byte
-	dedup      map[string]*dedupNode
-	expireHeap dedupMinHeap
-	membership []snapshot.Member
+	mu           sync.RWMutex
+	eng          storage.Engine
+	dedup        map[string]*dedupNode
+	expireHeap   dedupMinHeap
+	membership   []snapshot.Member
+	appliedIndex uint64
+	appliedTerm  uint64
 }
 
-// NewStore creates an empty KV Store.
+// NewStore creates an empty KV Store backed by an in-memory COW B-tree engine.
 func NewStore() *Store {
-	return &Store{
-		data:  make(map[string][]byte),
+	s, _ := NewStoreWithEngine(storage.NewMemoryEngine())
+	return s
+}
+
+// NewStoreWithEngine wraps eng in a Store and recovers any persisted system
+// metadata (applied index, membership, and client dedup sessions).
+func NewStoreWithEngine(eng storage.Engine) (*Store, error) {
+	if eng == nil {
+		eng = storage.NewMemoryEngine()
+	}
+	s := &Store{
+		eng:   eng,
 		dedup: make(map[string]*dedupNode),
 	}
+	if err := s.loadPersistedMetadata(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) loadPersistedMetadata() error {
+	if rawApplied, ok, err := s.eng.GetSystem(sysAppliedKey); err != nil {
+		return err
+	} else if ok && len(rawApplied) == 16 {
+		s.appliedIndex = binary.LittleEndian.Uint64(rawApplied[0:8])
+		s.appliedTerm = binary.LittleEndian.Uint64(rawApplied[8:16])
+	}
+
+	if rawMem, ok, err := s.eng.GetSystem(sysMembershipKey); err != nil {
+		return err
+	} else if ok {
+		members, merr := decodeMembershipBytes(rawMem)
+		if merr != nil {
+			return merr
+		}
+		s.membership = members
+	}
+
+	dedupItems, err := s.eng.ScanSystem(sysDedupPrefix)
+	if err != nil {
+		return err
+	}
+	for _, item := range dedupItems {
+		cid := item.Key[len(sysDedupPrefix):]
+		entry, derr := decodeDedupEntry(item.Value)
+		if derr != nil {
+			return derr
+		}
+		node := &dedupNode{
+			clientID: cid,
+			heapIdx:  len(s.expireHeap),
+			entry:    entry,
+		}
+		s.dedup[cid] = node
+		s.expireHeap = append(s.expireHeap, node)
+	}
+	heap.Init(&s.expireHeap)
+	return nil
+}
+
+// Engine returns the underlying storage.Engine.
+func (s *Store) Engine() storage.Engine {
+	return s.eng
+}
+
+// PersistedApplied returns the highest Raft (index, term) persisted inside the engine.
+func (s *Store) PersistedApplied() (uint64, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.appliedIndex, s.appliedTerm
+}
+
+// Close closes the underlying storage engine.
+func (s *Store) Close() error {
+	if s.eng == nil {
+		return nil
+	}
+	return s.eng.Close()
 }
 
 // Get returns a copy of the value for key and whether it exists.
 func (s *Store) Get(key string) ([]byte, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	v, ok := s.data[key]
-	if !ok {
+	v, ok, err := s.eng.Get(key)
+	if err != nil {
 		return nil, false
 	}
-	return cloneBytes(v), true
+	return v, ok
 }
 
-// Len returns the number of keys currently stored.
+// GetStrict retrieves key and returns any underlying storage error.
+func (s *Store) GetStrict(key string) ([]byte, bool, error) {
+	return s.eng.Get(key)
+}
+
+// Scan returns ordered KV pairs in [start, end) up to limit.
+func (s *Store) Scan(start, end string, limit int) ([]storage.KVPair, error) {
+	return s.eng.Scan(start, end, limit)
+}
+
+// ScanOpts executes an ordered range, prefix, reverse, or paginated scan.
+func (s *Store) ScanOpts(opts storage.ScanOptions) (storage.ScanResult, error) {
+	return s.eng.ScanOpts(opts)
+}
+
+// Len returns the key count tracked by the storage engine.
 func (s *Store) Len() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.data)
+	return int(s.eng.Stats().KeysApprox) //nolint:gosec // cluster key count
 }
 
 // DedupLen returns the number of active client sessions in the dedup table.
@@ -185,47 +277,162 @@ func (s *Store) Membership() []snapshot.Member {
 	return out
 }
 
-// SetMembership updates the cluster membership tracked inside snapshot bodies.
+// SetMembership updates the cluster membership tracked inside snapshot bodies and engine metadata.
 func (s *Store) SetMembership(members []snapshot.Member) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.membership = make([]snapshot.Member, len(members))
 	copy(s.membership, members)
+	_ = s.eng.ApplyBatch([]storage.WriteOp{{
+		System: true,
+		Key:    sysMembershipKey,
+		Value:  encodeMembershipBytes(s.membership),
+	}})
 }
 
-// Apply deterministically executes cmd against the state machine, enforces
-// client-session deduplication, and expires sessions idle > SessionTTL using
-// cmd.TimestampUnixNano (never wall-clock time).
+// RecordApplied atomically persists Raft applied watermark and optional membership
+// for NoOp and ConfigChange entries.
+func (s *Store) RecordApplied(index, term uint64, members []snapshot.Member) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ops []storage.WriteOp
+	if index > 0 {
+		ops = append(ops, storage.WriteOp{
+			System: true,
+			Key:    sysAppliedKey,
+			Value:  encodeAppliedMeta(index, term),
+		})
+	}
+	if members != nil {
+		ops = append(ops, storage.WriteOp{
+			System: true,
+			Key:    sysMembershipKey,
+			Value:  encodeMembershipBytes(members),
+		})
+	}
+	if len(ops) > 0 {
+		if err := s.eng.ApplyBatch(ops); err != nil {
+			return err
+		}
+	}
+	if members != nil {
+		s.membership = make([]snapshot.Member, len(members))
+		copy(s.membership, members)
+	}
+	if index > s.appliedIndex {
+		s.appliedIndex = index
+		s.appliedTerm = term
+	}
+	return nil
+}
+
+// Apply executes cmd against the store without associating a specific Raft log index.
 func (s *Store) Apply(cmd Command) ApplyResult {
+	res, err := s.ApplyAt(0, 0, cmd)
+	if err != nil {
+		return ApplyResult{ErrCode: ErrCodeInvalidArg}
+	}
+	return res
+}
+
+// ApplyAt deterministically executes cmd at (index, term), persists KV changes,
+// dedup state, session expirations, and applied watermark atomically in one
+// storage ApplyBatch, and returns any underlying storage error.
+func (s *Store) ApplyAt(index, term uint64, cmd Command) (ApplyResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var expiredIDs []string
 	if cmd.TimestampUnixNano > 0 {
-		s.expireSessionsLocked(cmd.TimestampUnixNano)
+		expiredIDs = s.collectExpiredLocked(cmd.TimestampUnixNano)
+	}
+
+	var ops []storage.WriteOp
+	for _, cid := range expiredIDs {
+		ops = append(ops, storage.WriteOp{
+			System: true,
+			Key:    sysDedupPrefix + cid,
+			Delete: true,
+		})
+	}
+	if index > 0 {
+		ops = append(ops, storage.WriteOp{
+			System: true,
+			Key:    sysAppliedKey,
+			Value:  encodeAppliedMeta(index, term),
+		})
+	}
+
+	commitMeta := func(updatedNode *dedupNode, newEntry *DedupEntry) error {
+		if len(ops) > 0 {
+			if err := s.eng.ApplyBatch(ops); err != nil {
+				return err
+			}
+		}
+		for _, cid := range expiredIDs {
+			s.evictSessionByIDLocked(cid)
+		}
+		if newEntry != nil {
+			if updatedNode != nil {
+				updatedNode.entry = *newEntry
+				heap.Fix(&s.expireHeap, updatedNode.heapIdx)
+			} else {
+				node := &dedupNode{
+					clientID: cmd.ClientID,
+					entry:    *newEntry,
+				}
+				s.dedup[cmd.ClientID] = node
+				heap.Push(&s.expireHeap, node)
+			}
+		}
+		if index > s.appliedIndex {
+			s.appliedIndex = index
+			s.appliedTerm = term
+		}
+		return nil
 	}
 
 	if cmd.Type == CmdNoOp || cmd.Type == CmdConfigChange {
-		return ApplyResult{ErrCode: ErrCodeOK}
+		if err := commitMeta(nil, nil); err != nil {
+			return ApplyResult{}, err
+		}
+		return ApplyResult{ErrCode: ErrCodeOK}, nil
 	}
 
 	if cmd.Key == "" {
-		return ApplyResult{ErrCode: ErrCodeInvalidArg}
+		if err := commitMeta(nil, nil); err != nil {
+			return ApplyResult{}, err
+		}
+		return ApplyResult{ErrCode: ErrCodeInvalidArg}, nil
 	}
 
 	hasSession := cmd.ClientID != "" && cmd.Seq > 0
 	if hasSession {
 		if node, ok := s.dedup[cmd.ClientID]; ok {
 			if cmd.Seq == node.entry.LastSeq {
+				updatedEntry := node.entry
+				var updatedPtr *DedupEntry
 				if cmd.TimestampUnixNano > node.entry.LastActiveUnixNano {
-					node.entry.LastActiveUnixNano = cmd.TimestampUnixNano
-					heap.Fix(&s.expireHeap, node.heapIdx)
+					updatedEntry.LastActiveUnixNano = cmd.TimestampUnixNano
+					updatedPtr = &updatedEntry
+					ops = append(ops, storage.WriteOp{
+						System: true,
+						Key:    sysDedupPrefix + cmd.ClientID,
+						Value:  encodeDedupEntry(updatedEntry),
+					})
+				}
+				if err := commitMeta(node, updatedPtr); err != nil {
+					return ApplyResult{}, err
 				}
 				res := cloneResult(node.entry.LastResult)
 				res.Deduplicated = true
-				return res
+				return res, nil
 			}
 			if cmd.Seq < node.entry.LastSeq {
-				return ApplyResult{ErrCode: ErrCodeStaleSeq}
+				if err := commitMeta(nil, nil); err != nil {
+					return ApplyResult{}, err
+				}
+				return ApplyResult{ErrCode: ErrCodeStaleSeq}, nil
 			}
 		}
 	}
@@ -233,14 +440,20 @@ func (s *Store) Apply(cmd Command) ApplyResult {
 	var res ApplyResult
 	switch cmd.Type {
 	case CmdPut:
-		s.data[cmd.Key] = cloneBytes(cmd.Value)
+		ops = append(ops, storage.WriteOp{Key: cmd.Key, Value: cloneBytes(cmd.Value)})
 		res = ApplyResult{ErrCode: ErrCodeOK}
 	case CmdDelete:
-		_, existed := s.data[cmd.Key]
-		delete(s.data, cmd.Key)
+		_, existed, gerr := s.eng.Get(cmd.Key)
+		if gerr != nil {
+			return ApplyResult{}, gerr
+		}
+		ops = append(ops, storage.WriteOp{Key: cmd.Key, Delete: true})
 		res = ApplyResult{ErrCode: ErrCodeOK, Deleted: existed}
 	case CmdCAS:
-		cur, exists := s.data[cmd.Key]
+		cur, exists, gerr := s.eng.Get(cmd.Key)
+		if gerr != nil {
+			return ApplyResult{}, gerr
+		}
 		matched := false
 		if cmd.ExpectedPresent {
 			matched = exists && bytes.Equal(cur, cmd.ExpectedValue)
@@ -248,7 +461,7 @@ func (s *Store) Apply(cmd Command) ApplyResult {
 			matched = !exists
 		}
 		if matched {
-			s.data[cmd.Key] = cloneBytes(cmd.Value)
+			ops = append(ops, storage.WriteOp{Key: cmd.Key, Value: cloneBytes(cmd.Value)})
 			res = ApplyResult{
 				ErrCode:    ErrCodeOK,
 				CASMatched: true,
@@ -262,60 +475,101 @@ func (s *Store) Apply(cmd Command) ApplyResult {
 			}
 		}
 	default:
-		return ApplyResult{ErrCode: ErrCodeInvalidArg}
+		return ApplyResult{ErrCode: ErrCodeInvalidArg}, nil
 	}
 
+	var existingNode *dedupNode
+	var newEntryPtr *DedupEntry
 	if hasSession {
 		newEntry := DedupEntry{
 			LastSeq:            cmd.Seq,
 			LastResult:         cloneResult(res),
 			LastActiveUnixNano: cmd.TimestampUnixNano,
 		}
-		if node, exists := s.dedup[cmd.ClientID]; exists {
-			node.entry = newEntry
-			heap.Fix(&s.expireHeap, node.heapIdx)
-		} else {
-			node := &dedupNode{
-				clientID: cmd.ClientID,
-				entry:    newEntry,
-			}
-			s.dedup[cmd.ClientID] = node
+		existingNode = s.dedup[cmd.ClientID]
+		newEntryPtr = &newEntry
+		ops = append(ops, storage.WriteOp{
+			System: true,
+			Key:    sysDedupPrefix + cmd.ClientID,
+			Value:  encodeDedupEntry(newEntry),
+		})
+	}
+	if err := commitMeta(existingNode, newEntryPtr); err != nil {
+		return ApplyResult{}, err
+	}
+	return res, nil
+}
+
+func (s *Store) collectExpiredLocked(nowUnixNano int64) []string {
+	ttlNano := int64(SessionTTL)
+	var expired []string
+	// Pop all expired sessions temporarily so we collect the exact victim set, then push them
+	// back so s.dedup/s.expireHeap only drop them after ApplyBatch persists.
+	for len(s.expireHeap) > 0 {
+		if nowUnixNano-s.expireHeap[0].entry.LastActiveUnixNano <= ttlNano {
+			break
+		}
+		popped, ok := heap.Pop(&s.expireHeap).(*dedupNode)
+		if !ok {
+			break
+		}
+		expired = append(expired, popped.clientID)
+	}
+	for _, cid := range expired {
+		if node, ok := s.dedup[cid]; ok {
 			heap.Push(&s.expireHeap, node)
 		}
 	}
-	return res
+	return expired
 }
 
-func (s *Store) expireSessionsLocked(nowUnixNano int64) {
-	ttlNano := int64(SessionTTL)
-	// Evict oldest expired sessions from min-heap without scanning active entries.
-	for len(s.expireHeap) > 0 && nowUnixNano-s.expireHeap[0].entry.LastActiveUnixNano > ttlNano {
-		if popped, ok := heap.Pop(&s.expireHeap).(*dedupNode); ok {
-			delete(s.dedup, popped.clientID)
-		}
+func (s *Store) evictSessionByIDLocked(cid string) {
+	node, ok := s.dedup[cid]
+	if !ok {
+		return
 	}
+	if node.heapIdx >= 0 && node.heapIdx < len(s.expireHeap) {
+		heap.Remove(&s.expireHeap, node.heapIdx)
+	}
+	delete(s.dedup, cid)
 }
 
-// Snapshot serializes the full KV map, client dedup table, and membership
-// deterministically for storage in a Raft snapshot body.
+// Snapshot serializes the full KV dataset, client dedup table, and membership
+// deterministically from a pinned point-in-time StorageSnapshot.
 func (s *Store) Snapshot() ([]byte, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	// Precompute exact serialized byte length so large snapshots allocate once.
-	estSize := 4 + 2 + 4 + 4 + 4 // magic + ver + 3x section counts
-	keys := make([]string, 0, len(s.data))
-	for k, v := range s.data {
-		keys = append(keys, k)
-		estSize += 4 + len(k) + 4 + len(v)
+	engSnap, err := s.eng.Snapshot()
+	if err != nil {
+		s.mu.RUnlock()
+		return nil, err
 	}
+
+	estSize := 4 + 2 + 4 + 4 + 4 // magic + ver + 3x section counts
 	clients := make([]string, 0, len(s.dedup))
+	dedupCopy := make(map[string]DedupEntry, len(s.dedup))
 	for cid, node := range s.dedup {
 		clients = append(clients, cid)
+		dedupCopy[cid] = DedupEntry{
+			LastSeq:            node.entry.LastSeq,
+			LastActiveUnixNano: node.entry.LastActiveUnixNano,
+			LastResult:         cloneResult(node.entry.LastResult),
+		}
 		estSize += 4 + len(cid) + 8 + 8 + 4 + 4 + len(node.entry.LastResult.CurrentValue)
 	}
-	for _, m := range s.membership {
+	members := make([]snapshot.Member, len(s.membership))
+	copy(members, s.membership)
+	for _, m := range members {
 		estSize += 4 + len(m.ID) + 4 + len(m.RaftAddr) + 1
+	}
+	s.mu.RUnlock()
+	defer func() { _ = engSnap.Release() }()
+
+	items, err := engSnap.Scan("", "", 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, kv := range items {
+		estSize += 4 + len(kv.Key) + 4 + len(kv.Value)
 	}
 
 	var buf bytes.Buffer
@@ -323,20 +577,18 @@ func (s *Store) Snapshot() ([]byte, error) {
 	buf.WriteString(snapshotBodyMagic)
 	writeU16(&buf, snapshotBodyVer)
 
-	// 1. Deterministic KV map.
-	sort.Strings(keys)
-	writeU32(&buf, uint32(len(keys))) //nolint:gosec // map count fits uint32
-	for _, k := range keys {
-		writeBytes(&buf, []byte(k))
-		writeBytes(&buf, s.data[k])
+	// 1. Deterministic KV map (already sorted lexicographically by StorageSnapshot).
+	writeU32(&buf, uint32(len(items))) //nolint:gosec // map count fits uint32
+	for _, item := range items {
+		writeBytes(&buf, []byte(item.Key))
+		writeBytes(&buf, item.Value)
 	}
 
 	// 2. Deterministic Dedup table.
 	sort.Strings(clients)
 	writeU32(&buf, uint32(len(clients))) //nolint:gosec // session count fits uint32
 	for _, cid := range clients {
-		node := s.dedup[cid]
-		entry := node.entry
+		entry := dedupCopy[cid]
 		writeBytes(&buf, []byte(cid))
 		writeU64(&buf, entry.LastSeq)
 		writeU64(&buf, uint64(entry.LastActiveUnixNano)) //nolint:gosec // preserving signed int64 bits
@@ -348,8 +600,6 @@ func (s *Store) Snapshot() ([]byte, error) {
 	}
 
 	// 3. Deterministic cluster membership.
-	members := make([]snapshot.Member, len(s.membership))
-	copy(members, s.membership)
 	sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
 	writeU32(&buf, uint32(len(members))) //nolint:gosec // member count fits uint32
 	for _, m := range members {
@@ -361,9 +611,15 @@ func (s *Store) Snapshot() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// Restore atomically replaces the KV map, dedup table, and membership from
-// serialized snapshot bytes.
+// Restore atomically replaces the storage engine state, dedup table, and membership
+// from serialized snapshot bytes.
 func (s *Store) Restore(raw []byte) error {
+	return s.RestoreAt(0, 0, raw)
+}
+
+// RestoreAt atomically restores raw snapshot bytes and records (index, term)
+// as the engine's persisted applied watermark.
+func (s *Store) RestoreAt(index, term uint64, raw []byte) error {
 	r := &byteReader{b: raw}
 	magic, err := r.readN(4)
 	if err != nil || string(magic) != snapshotBodyMagic {
@@ -378,7 +634,7 @@ func (s *Store) Restore(raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: read kv count: %w", ErrCorruptState, err)
 	}
-	newData := make(map[string][]byte, kvCount)
+	userEntries := make([]storage.KVPair, 0, kvCount)
 	for range kvCount {
 		kb, kerr := r.readLenBytes()
 		if kerr != nil {
@@ -388,7 +644,7 @@ func (s *Store) Restore(raw []byte) error {
 		if verr != nil {
 			return fmt.Errorf("%w: read value: %w", ErrCorruptState, verr)
 		}
-		newData[string(kb)] = vb
+		userEntries = append(userEntries, storage.KVPair{Key: string(kb), Value: vb})
 	}
 
 	dedupCount, err := r.readU32()
@@ -397,6 +653,7 @@ func (s *Store) Restore(raw []byte) error {
 	}
 	newDedup := make(map[string]*dedupNode, dedupCount)
 	newHeap := make(dedupMinHeap, 0, dedupCount)
+	sysEntries := make([]storage.KVPair, 0, int(dedupCount)+2)
 	for range dedupCount {
 		cb, cerr := r.readLenBytes()
 		if cerr != nil {
@@ -419,23 +676,28 @@ func (s *Store) Restore(raw []byte) error {
 			return fmt.Errorf("%w: read current value: %w", ErrCorruptState, verr)
 		}
 		cid := string(cb)
+		entry := DedupEntry{
+			LastSeq:            seq,
+			LastActiveUnixNano: int64(ts), //nolint:gosec // restoring signed int64 bits
+			LastResult: ApplyResult{
+				ErrCode:      ErrCode(flags[0]),
+				Deleted:      flags[1] == 1,
+				CASMatched:   flags[2] == 1,
+				KeyExists:    flags[3] == 1,
+				CurrentValue: curVal,
+			},
+		}
 		node := &dedupNode{
 			clientID: cid,
 			heapIdx:  len(newHeap),
-			entry: DedupEntry{
-				LastSeq:            seq,
-				LastActiveUnixNano: int64(ts), //nolint:gosec // restoring signed int64 bits
-				LastResult: ApplyResult{
-					ErrCode:      ErrCode(flags[0]),
-					Deleted:      flags[1] == 1,
-					CASMatched:   flags[2] == 1,
-					KeyExists:    flags[3] == 1,
-					CurrentValue: curVal,
-				},
-			},
+			entry:    entry,
 		}
 		newDedup[cid] = node
 		newHeap = append(newHeap, node)
+		sysEntries = append(sysEntries, storage.KVPair{
+			Key:   sysDedupPrefix + cid,
+			Value: encodeDedupEntry(entry),
+		})
 	}
 	heap.Init(&newHeap)
 
@@ -468,11 +730,29 @@ func (s *Store) Restore(raw []byte) error {
 		return fmt.Errorf("%w: %d trailing bytes", ErrCorruptState, r.remaining())
 	}
 
+	sysEntries = append(sysEntries, storage.KVPair{
+		Key:   sysMembershipKey,
+		Value: encodeMembershipBytes(newMembers),
+	})
+	if index > 0 {
+		sysEntries = append(sysEntries, storage.KVPair{
+			Key:   sysAppliedKey,
+			Value: encodeAppliedMeta(index, term),
+		})
+	}
+
+	if err := s.eng.ReplaceAll(userEntries, sysEntries); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
-	s.data = newData
 	s.dedup = newDedup
 	s.expireHeap = newHeap
 	s.membership = newMembers
+	if index > 0 {
+		s.appliedIndex = index
+		s.appliedTerm = term
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -629,4 +909,103 @@ func (r *byteReader) readLenBytes() ([]byte, error) {
 		return nil, err
 	}
 	return cloneBytes(raw), nil
+}
+
+func encodeAppliedMeta(index, term uint64) []byte {
+	var b [16]byte
+	binary.LittleEndian.PutUint64(b[0:8], index)
+	binary.LittleEndian.PutUint64(b[8:16], term)
+	return b[:]
+}
+
+func encodeDedupEntry(entry DedupEntry) []byte {
+	var buf bytes.Buffer
+	writeU64(&buf, entry.LastSeq)
+	writeU64(&buf, uint64(entry.LastActiveUnixNano)) //nolint:gosec // preserving signed int64 bits
+	buf.WriteByte(byte(entry.LastResult.ErrCode))
+	buf.WriteByte(boolByte(entry.LastResult.Deleted))
+	buf.WriteByte(boolByte(entry.LastResult.CASMatched))
+	buf.WriteByte(boolByte(entry.LastResult.KeyExists))
+	writeBytes(&buf, entry.LastResult.CurrentValue)
+	return buf.Bytes()
+}
+
+func decodeDedupEntry(raw []byte) (DedupEntry, error) {
+	r := &byteReader{b: raw}
+	seq, err := r.readU64()
+	if err != nil {
+		return DedupEntry{}, fmt.Errorf("%w: decode dedup seq: %w", ErrCorruptState, err)
+	}
+	ts, err := r.readU64()
+	if err != nil {
+		return DedupEntry{}, fmt.Errorf("%w: decode dedup ts: %w", ErrCorruptState, err)
+	}
+	flags, err := r.readN(4)
+	if err != nil {
+		return DedupEntry{}, fmt.Errorf("%w: decode dedup flags: %w", ErrCorruptState, err)
+	}
+	curVal, err := r.readLenBytes()
+	if err != nil {
+		return DedupEntry{}, fmt.Errorf("%w: decode dedup val: %w", ErrCorruptState, err)
+	}
+	if r.remaining() != 0 {
+		return DedupEntry{}, fmt.Errorf("%w: decode dedup trailing bytes", ErrCorruptState)
+	}
+	return DedupEntry{
+		LastSeq:            seq,
+		LastActiveUnixNano: int64(ts), //nolint:gosec // restoring signed int64 bits
+		LastResult: ApplyResult{
+			ErrCode:      ErrCode(flags[0]),
+			Deleted:      flags[1] == 1,
+			CASMatched:   flags[2] == 1,
+			KeyExists:    flags[3] == 1,
+			CurrentValue: curVal,
+		},
+	}, nil
+}
+
+func encodeMembershipBytes(members []snapshot.Member) []byte {
+	sorted := make([]snapshot.Member, len(members))
+	copy(sorted, members)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	var buf bytes.Buffer
+	writeU32(&buf, uint32(len(sorted))) //nolint:gosec // member count fits uint32
+	for _, m := range sorted {
+		writeBytes(&buf, []byte(m.ID))
+		writeBytes(&buf, []byte(m.RaftAddr))
+		buf.WriteByte(byte(m.Role))
+	}
+	return buf.Bytes()
+}
+
+func decodeMembershipBytes(raw []byte) ([]snapshot.Member, error) {
+	r := &byteReader{b: raw}
+	count, err := r.readU32()
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode membership count: %w", ErrCorruptState, err)
+	}
+	out := make([]snapshot.Member, 0, count)
+	for range count {
+		idb, ierr := r.readLenBytes()
+		if ierr != nil {
+			return nil, fmt.Errorf("%w: decode member id: %w", ErrCorruptState, ierr)
+		}
+		ab, aerr := r.readLenBytes()
+		if aerr != nil {
+			return nil, fmt.Errorf("%w: decode member addr: %w", ErrCorruptState, aerr)
+		}
+		rb, rerr := r.readN(1)
+		if rerr != nil {
+			return nil, fmt.Errorf("%w: decode member role: %w", ErrCorruptState, rerr)
+		}
+		out = append(out, snapshot.Member{
+			ID:       string(idb),
+			RaftAddr: string(ab),
+			Role:     snapshot.MemberRole(rb[0]),
+		})
+	}
+	if r.remaining() != 0 {
+		return nil, fmt.Errorf("%w: decode membership trailing bytes", ErrCorruptState)
+	}
+	return out, nil
 }

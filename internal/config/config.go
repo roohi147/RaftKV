@@ -65,6 +65,16 @@ const (
 	DefaultLogLevel = "info"
 	// DefaultLogFormat is the default structured log format.
 	DefaultLogFormat = "json"
+	// DefaultStorageEngine selects the default KV state-machine backend ("memory" or "lsm").
+	DefaultStorageEngine = "memory"
+	// DefaultLSMMemtableBytes is the active memtable rotation threshold for LSMEngine (4 MiB).
+	DefaultLSMMemtableBytes int64 = 4 * 1024 * 1024
+	// DefaultLSMCompactionTrigger is the L0 SSTable count triggering background compaction.
+	DefaultLSMCompactionTrigger = 4
+	// DefaultLSMBloomFPRate is the Bloom filter target false-positive probability.
+	DefaultLSMBloomFPRate = 0.01
+	// DefaultLSMSyncWAL controls fsync durability on LSMEngine's internal WAL.
+	DefaultLSMSyncWAL = true
 )
 
 // Peer describes a cluster member parsed from `id=host:port`.
@@ -119,6 +129,11 @@ type Config struct {
 	Auth                    AuthConfig    `yaml:"auth"`
 	LogLevel                string        `yaml:"log_level"`
 	LogFormat               string        `yaml:"log_format"`
+	StorageEngine           string        `yaml:"storage_engine"`
+	LSMMemtableBytes        int64         `yaml:"lsm_memtable_bytes"`
+	LSMCompactionTrigger    int           `yaml:"lsm_compaction_trigger"`
+	LSMBloomFPRate          float64       `yaml:"lsm_bloom_fp_rate"`
+	LSMSyncWAL              bool          `yaml:"lsm_sync_wal"`
 	RestoreFile             string        `yaml:"-"`
 
 	ParsedPeers       []Peer `yaml:"-"`
@@ -151,6 +166,11 @@ func Default() Config {
 		TLS:                     TLSConfig{Enabled: true},
 		LogLevel:                DefaultLogLevel,
 		LogFormat:               DefaultLogFormat,
+		StorageEngine:           DefaultStorageEngine,
+		LSMMemtableBytes:        DefaultLSMMemtableBytes,
+		LSMCompactionTrigger:    DefaultLSMCompactionTrigger,
+		LSMBloomFPRate:          DefaultLSMBloomFPRate,
+		LSMSyncWAL:              DefaultLSMSyncWAL,
 	}
 }
 
@@ -300,6 +320,37 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: invalid log_format %q (want json|text)", c.LogFormat)
 	}
 
+	if strings.TrimSpace(c.StorageEngine) == "" {
+		c.StorageEngine = DefaultStorageEngine
+	}
+	switch strings.ToLower(c.StorageEngine) {
+	case "memory", "lsm":
+		c.StorageEngine = strings.ToLower(c.StorageEngine)
+	default:
+		return fmt.Errorf("config: invalid storage_engine %q (want memory|lsm)", c.StorageEngine)
+	}
+	if c.StorageEngine == "lsm" {
+		if c.LSMMemtableBytes <= 0 {
+			return errors.New("config: lsm_memtable_bytes must be > 0")
+		}
+		if c.LSMCompactionTrigger <= 0 {
+			return errors.New("config: lsm_compaction_trigger must be > 0")
+		}
+		if c.LSMBloomFPRate <= 0 || c.LSMBloomFPRate >= 1 {
+			return errors.New("config: lsm_bloom_fp_rate must be in (0, 1)")
+		}
+	} else {
+		if c.LSMMemtableBytes < 0 {
+			return errors.New("config: lsm_memtable_bytes must be >= 0")
+		}
+		if c.LSMCompactionTrigger < 0 {
+			return errors.New("config: lsm_compaction_trigger must be >= 0")
+		}
+		if c.LSMBloomFPRate < 0 || c.LSMBloomFPRate >= 1 {
+			return errors.New("config: lsm_bloom_fp_rate must be in [0, 1)")
+		}
+	}
+
 	peers, err := parsePeers(c.Peers)
 	if err != nil {
 		return err
@@ -409,6 +460,7 @@ func applyEnvStrings(cfg *Config, getenv func(string) string) error {
 		{"RAFTKV_AUTH_TOKEN_FILE", &cfg.Auth.TokenFile},
 		{"RAFTKV_LOG_LEVEL", &cfg.LogLevel},
 		{"RAFTKV_LOG_FORMAT", &cfg.LogFormat},
+		{"RAFTKV_STORAGE_ENGINE", &cfg.StorageEngine},
 		{"RAFTKV_RESTORE_FILE", &cfg.RestoreFile},
 	}
 	for _, sv := range strVars {
@@ -490,6 +542,7 @@ func applyEnvNumbersAndBools(cfg *Config, getenv func(string) string) error {
 		{"RAFTKV_MAX_INFLIGHT_APPENDS", &cfg.MaxInflightAppends},
 		{"RAFTKV_MAX_KEY_BYTES", &cfg.MaxKeyBytes},
 		{"RAFTKV_MAX_VALUE_BYTES", &cfg.MaxValueBytes},
+		{"RAFTKV_LSM_COMPACTION_TRIGGER", &cfg.LSMCompactionTrigger},
 	}
 	for _, iv := range intVars {
 		if v := getenv(iv.key); v != "" {
@@ -499,6 +552,27 @@ func applyEnvNumbersAndBools(cfg *Config, getenv func(string) string) error {
 			}
 			*iv.dst = n
 		}
+	}
+	if v := getenv("RAFTKV_LSM_MEMTABLE_BYTES"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("config: invalid RAFTKV_LSM_MEMTABLE_BYTES=%q: %w", v, err)
+		}
+		cfg.LSMMemtableBytes = n
+	}
+	if v := getenv("RAFTKV_LSM_BLOOM_FP_RATE"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return fmt.Errorf("config: invalid RAFTKV_LSM_BLOOM_FP_RATE=%q: %w", v, err)
+		}
+		cfg.LSMBloomFPRate = f
+	}
+	if v := getenv("RAFTKV_LSM_SYNC_WAL"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("config: invalid RAFTKV_LSM_SYNC_WAL=%q: %w", v, err)
+		}
+		cfg.LSMSyncWAL = b
 	}
 	if v := getenv("RAFTKV_WAL_SEGMENT_SIZE"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -551,6 +625,11 @@ func applyFlags(cfg *Config, args []string) error {
 	fs.StringVar(&cfg.Auth.TokenFile, "auth-token-file", cfg.Auth.TokenFile, "bearer token file")
 	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "log level")
 	fs.StringVar(&cfg.LogFormat, "log-format", cfg.LogFormat, "log format")
+	fs.StringVar(&cfg.StorageEngine, "storage-engine", cfg.StorageEngine, "KV storage engine backend (memory|lsm)")
+	fs.Int64Var(&cfg.LSMMemtableBytes, "lsm-memtable-bytes", cfg.LSMMemtableBytes, "LSM active memtable rotation size in bytes")
+	fs.IntVar(&cfg.LSMCompactionTrigger, "lsm-compaction-trigger", cfg.LSMCompactionTrigger, "LSM L0 table count triggering compaction")
+	fs.Float64Var(&cfg.LSMBloomFPRate, "lsm-bloom-fp-rate", cfg.LSMBloomFPRate, "LSM Bloom filter false-positive probability")
+	fs.BoolVar(&cfg.LSMSyncWAL, "lsm-sync-wal", cfg.LSMSyncWAL, "fsync LSM storage WAL on every batch")
 	fs.StringVar(&cfg.RestoreFile, "restore", cfg.RestoreFile, "path to snapshot backup file to restore single-node cluster from")
 
 	if err := fs.Parse(args); err != nil {
