@@ -1,0 +1,21 @@
+# RaftKV 2.0 Compaction, Snapshot Under Load, & Recovery (2026-12-30T07:15:36Z)
+
+=== 1. Compaction under concurrent writes (LSM 64 KiB memtable, trigger=2, 1 KB values) ===
+| Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lsm-compact-under-load | 22223 | 0 | 4444.6 | 2.32 | 5.39 | 8.86 | 15.44 |
+TELEMETRY compact-under-load: total_rss_kb=293376 cpu_ticks=3017 total_data_dir_kb=85488 leader_keys=215 leader_compactions=260 leader_storage_disk_bytes=237298
+
+=== 2. Snapshot generation under concurrent write load (threshold=500, 1 KB values) ===
+| Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| memory-snap-under-load | 17938 | 0 | 3587.3 | 2.45 | 8.09 | 16.93 | 44.38 |
+TELEMETRY snap-under-load-memory: total_rss_kb=90380 cpu_ticks=2947 total_data_dir_kb=70004 leader_keys=300 leader_compactions=0 leader_storage_disk_bytes=0
+--- Measuring cluster restart recovery time (memory) ---
+RECOVERY_DURATION memory_3node_ms=556
+| Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lsm-snap-under-load | 14491 | 0 | 2897.7 | 3.35 | 9.36 | 15.73 | 27.45 |
+TELEMETRY snap-under-load-lsm: total_rss_kb=115444 cpu_ticks=2964 total_data_dir_kb=67164 leader_keys=315 leader_compactions=18 leader_storage_disk_bytes=764058
+--- Measuring cluster restart recovery time (lsm) ---
+RECOVERY_DURATION lsm_3node_ms=644

@@ -1,5 +1,6 @@
 // Command raftkv-bench is a concurrent load generator and HDR-histogram
-// latency/throughput benchmark tool for RaftKV.
+// latency/throughput benchmark tool for RaftKV supporting KV point ops,
+// sequential/random access patterns, range/prefix scans, and multi-key transactions.
 package main
 
 import (
@@ -31,6 +32,10 @@ type benchConfig struct {
 	valueSize   int
 	addrs       string
 	label       string
+	workload    string
+	pattern     string
+	scanLimit   int
+	txnKeys     int
 	noHeader    bool
 	insecureDev bool
 	tlsCA       string
@@ -43,6 +48,7 @@ type benchResult struct {
 	label   string
 	ops     int64
 	errors  int64
+	retries uint64
 	opsSec  float64
 	p50Ms   float64
 	p95Ms   float64
@@ -90,6 +96,10 @@ func parseFlags(args []string) (benchConfig, error) {
 		valueSize: 128,
 		addrs:     "127.0.0.1:8001",
 		label:     "benchmark",
+		workload:  "kv",
+		pattern:   "random",
+		scanLimit: 50,
+		txnKeys:   2,
 	}
 
 	fs := flag.NewFlagSet("raftkv-bench", flag.ContinueOnError)
@@ -102,6 +112,10 @@ func parseFlags(args []string) (benchConfig, error) {
 	fs.IntVar(&cfg.valueSize, "value-size", cfg.valueSize, "value payload bytes for writes")
 	fs.StringVar(&cfg.addrs, "addrs", cfg.addrs, "comma-separated cluster client gRPC addresses")
 	fs.StringVar(&cfg.label, "label", cfg.label, "label column for markdown output")
+	fs.StringVar(&cfg.workload, "workload", cfg.workload, "workload type (kv|read|write|mixed|scan|scan-prefix|txn)")
+	fs.StringVar(&cfg.pattern, "pattern", cfg.pattern, "key access pattern (random|seq)")
+	fs.IntVar(&cfg.scanLimit, "scan-limit", cfg.scanLimit, "limit per scan/scan-prefix operation")
+	fs.IntVar(&cfg.txnKeys, "txn-keys", cfg.txnKeys, "number of keys updated per transaction")
 	fs.BoolVar(&cfg.noHeader, "no-header", false, "omit markdown table header")
 	fs.BoolVar(&cfg.insecureDev, "insecure-dev", false, "connect without TLS (dev only)")
 	fs.StringVar(&cfg.tlsCA, "tls-ca", "", "TLS CA certificate path")
@@ -129,6 +143,27 @@ func parseFlags(args []string) (benchConfig, error) {
 	}
 	if cfg.valueSize < 0 {
 		return benchConfig{}, errors.New("value-size must be >= 0")
+	}
+	cfg.workload = strings.ToLower(strings.TrimSpace(cfg.workload))
+	switch cfg.workload {
+	case "kv", "mixed":
+	case "read":
+		cfg.readRatio = 1.0
+	case "write":
+		cfg.readRatio = 0.0
+	case "scan", "scan-prefix", "txn":
+	default:
+		return benchConfig{}, fmt.Errorf("invalid workload %q (want kv|read|write|mixed|scan|scan-prefix|txn)", cfg.workload)
+	}
+	cfg.pattern = strings.ToLower(strings.TrimSpace(cfg.pattern))
+	if cfg.pattern != "random" && cfg.pattern != "seq" {
+		return benchConfig{}, fmt.Errorf("invalid pattern %q (want random|seq)", cfg.pattern)
+	}
+	if cfg.scanLimit <= 0 {
+		return benchConfig{}, errors.New("scan-limit must be > 0")
+	}
+	if cfg.txnKeys <= 0 || cfg.txnKeys > 64 {
+		return benchConfig{}, errors.New("txn-keys must be in [1, 64]")
 	}
 	if strings.TrimSpace(cfg.addrs) == "" {
 		return benchConfig{}, errors.New("addrs must not be empty")
@@ -163,7 +198,7 @@ func executeBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 		cOpts.PerRPCCreds = security.NewBearerTokenCredentials(cfg.token, !cfg.insecureDev)
 	}
 
-	// Pre-populate key space sequentially so read workloads hit populated keys.
+	// Pre-populate key space sequentially so read/scan/txn workloads hit populated keys.
 	seedClient, err := client.New(cOpts)
 	if err != nil {
 		return benchResult{}, err
@@ -206,6 +241,7 @@ func executeBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 	var recording atomic.Bool
 	var stopFlag atomic.Bool
 	var errCount atomic.Int64
+	var seqCounter atomic.Uint64
 	hists := make([]*hdr.Histogram, cfg.clients)
 	var wg sync.WaitGroup
 
@@ -218,14 +254,10 @@ func executeBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 			cl := workers[workerIdx]
 			h := hists[workerIdx]
 			for !stopFlag.Load() {
-				key := fmt.Sprintf("bench-k-%06d", rng.IntN(cfg.keySpace))
+				idx := pickKeyIndex(cfg.pattern, cfg.keySpace, &seqCounter, rng)
+				key := fmt.Sprintf("bench-k-%06d", idx)
 				start := time.Now()
-				var opErr error
-				if rng.Float64() < cfg.readRatio {
-					_, _, opErr = cl.Get(ctx, key)
-				} else {
-					_, opErr = cl.Put(ctx, key, payload)
-				}
+				opErr := runBenchOp(ctx, cl, cfg, key, idx, payload, rng)
 				durUs := max(int64(1), time.Since(start).Microseconds())
 				if recording.Load() {
 					if opErr != nil {
@@ -253,12 +285,17 @@ func executeBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 	for _, h := range hists {
 		merged.Merge(h)
 	}
+	var retries uint64
+	for _, cl := range workers {
+		retries += cl.Stats().Retries
+	}
 
 	totalOps := merged.TotalCount()
 	return benchResult{
 		label:   cfg.label,
 		ops:     totalOps,
 		errors:  errCount.Load(),
+		retries: retries,
 		opsSec:  float64(totalOps) / elapsed.Seconds(),
 		p50Ms:   float64(merged.ValueAtPercentile(50)) / 1000.0,
 		p95Ms:   float64(merged.ValueAtPercentile(95)) / 1000.0,
@@ -266,4 +303,53 @@ func executeBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 		p999Ms:  float64(merged.ValueAtPercentile(99.9)) / 1000.0,
 		elapsed: elapsed,
 	}, nil
+}
+
+func pickKeyIndex(pattern string, keySpace int, seqCounter *atomic.Uint64, rng *rand.Rand) int {
+	if pattern == "seq" {
+		n := seqCounter.Add(1) - 1
+		return int(n % uint64(keySpace)) //nolint:gosec // bounded by keySpace
+	}
+	return rng.IntN(keySpace)
+}
+
+func runBenchOp(ctx context.Context, cl *client.Client, cfg benchConfig, key string, idx int, payload []byte, rng *rand.Rand) error {
+	switch cfg.workload {
+	case "scan":
+		endIdx := min(cfg.keySpace, idx+cfg.scanLimit)
+		endKey := fmt.Sprintf("bench-k-%06d", endIdx)
+		_, err := cl.Scan(ctx, client.ScanOptions{
+			StartKey: key,
+			EndKey:   endKey,
+			Limit:    uint32(cfg.scanLimit), //nolint:gosec // scanLimit validated > 0
+		})
+		return err
+	case "scan-prefix":
+		prefix := fmt.Sprintf("bench-k-%04d", idx/100)
+		_, err := cl.ScanPrefix(ctx, prefix, client.ScanOptions{
+			Limit: uint32(cfg.scanLimit), //nolint:gosec // scanLimit validated > 0
+		})
+		return err
+	case "txn":
+		tx := cl.BeginTxn()
+		for j := range cfg.txnKeys {
+			k := fmt.Sprintf("bench-k-%06d", (idx+j)%cfg.keySpace)
+			tx.Put(k, payload)
+		}
+		res, err := tx.Commit(ctx)
+		if err != nil {
+			return err
+		}
+		if !res.Succeeded {
+			return errors.New("txn aborted")
+		}
+		return nil
+	default:
+		if rng.Float64() < cfg.readRatio {
+			_, _, err := cl.Get(ctx, key)
+			return err
+		}
+		_, err := cl.Put(ctx, key, payload)
+		return err
+	}
 }

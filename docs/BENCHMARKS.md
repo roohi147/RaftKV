@@ -97,3 +97,39 @@ Measured on `fix/robustness` with `16` concurrent clients, `1s` warmup + `3s` me
 2. **Cluster size impact:** 3-node clusters outperform 5-node clusters across both `always` and `batch` workloads (quorum of 2 vs 3 RTTs and less local CPU/disk contention across 5 server processes on one host).
 3. **`fsync=always` vs `fsync=batch`:** Because Raft's single-goroutine event loop already batches concurrent client proposals in memory (`dispatchInbound`) and issues one sequential `WAL.AppendEntries` write per batch, `wal.SyncBatch` only ever has one writer in `batchCh` at a time. Consequently, `fsync=batch` behaves as a fixed **2 ms delayed-fsync timer** rather than multi-writer group commit. On fast virtualized NVMe/`tmpfs`, `fsync=always` outperforms `batch` across 128 B and read-heavy workloads (`2,084.3` vs `1,458.0` median ops/s on 3n 128 B writes; `5,330.3` vs `3,835.6` on 95% reads), while showing wider variance and lower median on 4 KB `100w` (`637.8` vs `1,258.0` on 3n; `367.8` vs `830.3` on 5n) due to unthrottled per-batch WAL sync bursts on loopback. Use `fsync=always` in normal deployments.
 4. **Tail predictability & zero errors:** All 72 matrix runs (`0` errors across every cell) maintained sub-50 ms p99 latency on 3-node 128 B configurations, and 64 MiB large-state runs cut median p99.9 write spikes nearly in half (`5,959.68 -> 3,137.53 ms`).
+
+---
+
+## RaftKV 2.0 Workloads: MemoryEngine vs LSMEngine, Scans, Transactions, Compaction & Recovery
+
+Measured via `scripts/bench-v2.sh` using `cmd/raftkv-bench` on `feat/raftkv-2.0` (`12` concurrent clients, `1s` warmup + `3s` measurement, `key-space=500`, `128 B` values, `fsync=always`, 3 runs per engine/workload). Raw outputs: [raftkv2_workloads.txt](./bench/raftkv2_workloads.txt) and [raftkv2_compaction_snap_recovery.txt](./bench/raftkv2_compaction_snap_recovery.txt).
+
+### 1. MemoryEngine vs LSMEngine (3-Node Cluster, 3-Run Median & Min–Max Range)
+
+| Workload | Memory Throughput Median (Min–Max ops/s) | Memory p50 / p99 (ms) | LSM Throughput Median (Min–Max ops/s) | LSM p50 / p99 (ms) |
+|---|---:|---:|---:|---:|
+| Random Write | 5,849.6 (1,221.3–8,992.2) | 1.82 / 5.36 | 4,708.3 (3,620.2–5,122.9) | 2.06 / 9.98 |
+| Sequential Write | 6,977.9 (2,195.7–8,399.8) | 1.57 / 4.12 | 5,997.1 (4,759.9–6,633.8) | 1.78 / 5.81 |
+| Random Read (`ReadIndex`) | 10,246.2 (7,052.7–10,588.4) | 1.12 / 3.95 | 9,765.3 (8,976.1–9,789.1) | 1.11 / 3.54 |
+| Sequential Read (`ReadIndex`) | 10,314.6 (9,687.6–11,363.5) | 1.10 / 2.74 | 9,609.5 (7,880.9–10,534.9) | 1.14 / 3.27 |
+| Mixed 50% Read / 50% Write | 8,746.5 (5,500.5–9,573.5) | 1.25 / 3.26 | 7,260.2 (6,827.8–8,094.2) | 1.44 / 4.79 |
+| Range Scan (`limit=50`) | 8,402.2 (2,906.7–8,418.0) | 1.30 / 3.87 | 2,331.3 (2,321.8–6,845.6) | 4.78 / 12.70 |
+| Prefix Scan (`limit=50`) | 8,063.0 (3,181.0–8,467.9) | 1.30 / 4.43 | 2,921.9 (2,079.0–6,014.8) | 3.91 / 9.41 |
+| Atomic Multi-Key Txn (`3 keys`) | 5,030.1 (1,371.7–6,450.9) | 2.08 / 7.22 | 5,534.2 (5,178.5–6,129.1) | 1.97 / 5.84 |
+
+### 2. 3-Node vs 5-Node Scaling (LSMEngine, 3-Run Median)
+
+| Workload | 3-Node LSM Median (ops/s, p50 / p99 ms) | 5-Node LSM Median (ops/s, p50 / p99 ms) |
+|---|---:|---:|
+| Random Write | 4,708.3 (2.06 / 9.98) | 3,808.8 (2.75 / 9.22) |
+| Mixed 50/50 | 7,260.2 (1.44 / 4.79) | 4,794.4 (2.17 / 7.35) |
+| Atomic 3-Key Txn | 5,534.2 (1.97 / 5.84) | 3,165.1 (3.27 / 12.57) |
+
+### 3. Compaction Under Load, Background Snapshot Generation, & Cluster Recovery
+
+- **LSMEngine Compaction Under Load** (`64 KiB` memtable, `compaction_trigger=2`, `1 KiB` random writes, `5s` window): **4,444.6 ops/s** (`22,223 ops`, `0 errors`, `p50=2.32 ms`, `p99=8.86 ms`) while completing **260 L0→L1 compactions** on the leader, keeping active SSTable+WAL engine footprint at **237,298 bytes** despite ~22 MiB of logical overwrites (`total_rss=293,376 KiB` across 3 nodes).
+- **Snapshot Generation Under Load (`snapshot_threshold=500`, `1 KiB` writes, `5s`):**
+  - `MemoryEngine`: **3,587.3 ops/s** (`p50=2.45 ms`, `p99=16.93 ms`, `0 errors`, `total_rss=90,380 KiB`), cold 3-node cluster restart & `/readyz` recovery in **556 ms**.
+  - `LSMEngine`: **2,897.7 ops/s** (`p50=3.35 ms`, `p99=15.73 ms`, `0 errors`, `18 compactions`, `total_rss=115,444 KiB`), cold 3-node cluster restart & `/readyz` recovery in **644 ms**.
+- **Snapshot Capture Lock-Free Overhead (`go test -bench=BenchmarkCaptureSnapshotVsSyncEncode`):** `O(1)` immutable snapshot capture takes **205.5 ns/op** (`136 B/op`, `3 allocs/op`) vs **3,689,531 ns/op** (`2,576,315 B/op`) for synchronous 5,000-key encoding inside the apply critical section.
+

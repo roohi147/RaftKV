@@ -33,10 +33,20 @@ func TestParseFlagsValidation(t *testing.T) {
 	_, err = parseFlags([]string{"--duration", "0s"})
 	require.Error(t, err)
 
-	cfg, err := parseFlags([]string{"--clients", "8", "--duration", "2s", "--warmup", "0s", "--read-ratio", "0.95", "--value-size", "4096", "--insecure-dev"})
+	_, err = parseFlags([]string{"--workload", "invalid"})
+	require.Error(t, err)
+	_, err = parseFlags([]string{"--pattern", "zipf"})
+	require.Error(t, err)
+	_, err = parseFlags([]string{"--txn-keys", "100"})
+	require.Error(t, err)
+
+	cfg, err := parseFlags([]string{"--clients", "8", "--duration", "2s", "--warmup", "0s", "--read-ratio", "0.95", "--value-size", "4096", "--workload", "scan", "--pattern", "seq", "--scan-limit", "25", "--insecure-dev"})
 	require.NoError(t, err)
 	require.Equal(t, 8, cfg.clients)
 	require.Equal(t, 4096, cfg.valueSize)
+	require.Equal(t, "scan", cfg.workload)
+	require.Equal(t, "seq", cfg.pattern)
+	require.Equal(t, 25, cfg.scanLimit)
 }
 
 func TestBenchSingleNodeMarkdownOutput(t *testing.T) {
@@ -107,4 +117,14 @@ func TestBenchSingleNodeMarkdownOutput(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out.String(), "| Scenario |")
 	require.Contains(t, out.String(), "| smoke-test |")
+
+	for _, extraArgs := range [][]string{
+		{"--addrs", clientAddr, "--clients", "2", "--warmup", "50ms", "--duration", "200ms", "--workload", "scan", "--pattern", "seq", "--scan-limit", "10", "--key-space", "20", "--insecure-dev", "--label", "scan-smoke"},
+		{"--addrs", clientAddr, "--clients", "2", "--warmup", "50ms", "--duration", "200ms", "--workload", "scan-prefix", "--scan-limit", "10", "--key-space", "20", "--insecure-dev", "--label", "prefix-smoke"},
+		{"--addrs", clientAddr, "--clients", "2", "--warmup", "50ms", "--duration", "200ms", "--workload", "txn", "--txn-keys", "2", "--key-space", "20", "--insecure-dev", "--label", "txn-smoke"},
+	} {
+		var wOut bytes.Buffer
+		require.NoError(t, run(extraArgs, &wOut))
+		require.Contains(t, wOut.String(), "| Scenario |")
+	}
 }
