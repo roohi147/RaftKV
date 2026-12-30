@@ -96,3 +96,27 @@ func TestStoreTxnAtomicCommitRollbackDedupAndSnapshot(t *testing.T) {
 	require.Equal(t, okCmd, dec)
 	require.NoError(t, DecodeCommandForFuzz(raw))
 }
+
+func FuzzDecodeCommand(f *testing.F) {
+	seedCmd := Command{
+		Type:              CmdTxn,
+		ClientID:          "fuzz-client",
+		Seq:               1,
+		TimestampUnixNano: 123456789,
+		TxnConditions: []TxnCondition{
+			{Key: "k1", Target: TxnCompareValue, ExpectedValue: []byte("v1")},
+		},
+		TxnOps: []TxnOp{
+			{Type: TxnOpPut, Key: "k1", Value: []byte("v2")},
+			{Type: TxnOpDelete, Key: "k2"},
+		},
+	}
+	if raw, err := EncodeCommand(seedCmd); err == nil {
+		f.Add(raw)
+	}
+	f.Fuzz(func(_ *testing.T, data []byte) {
+		if err := DecodeCommandForFuzz(data); err != nil {
+			return
+		}
+	})
+}

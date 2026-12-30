@@ -249,3 +249,20 @@ func TestKVServiceScanConsistentSnapshotAcrossWrites(t *testing.T) {
 	rt.scanSnapMu.Unlock()
 	require.Equal(t, 0, remaining)
 }
+
+func FuzzDecodeScanToken(f *testing.F) {
+	f.Add(encodeScanToken(scanToken{
+		Version:    scanTokenVersion,
+		Reverse:    false,
+		Consistent: true,
+		ReadIndex:  99,
+		SnapID:     42,
+		RangeHash:  computeScanRangeHash("scan_prefix", "", "", "k-", false, true),
+		LastKey:    "k-01",
+	}))
+	f.Fuzz(func(_ *testing.T, tok string) {
+		if _, err := decodeScanToken(tok); err != nil {
+			return
+		}
+	})
+}
