@@ -6,9 +6,9 @@ cd "${ROOT_DIR}"
 
 export PATH=/usr/local/go/bin:/home/roohi/go/bin:/root/go/bin:/usr/local/bin:/usr/bin:/bin
 
-OUT_WORKLOADS="${ROOT_DIR}/docs/bench/raftkv2_workloads.txt"
-OUT_OPS="${ROOT_DIR}/docs/bench/raftkv2_compaction_snap_recovery.txt"
-mkdir -p "${ROOT_DIR}/docs/bench"
+OUT_WORKLOADS="${OUT_WORKLOADS:-${ROOT_DIR}/docs/bench/raftkv2_workloads.txt}"
+OUT_OPS="${OUT_OPS:-${ROOT_DIR}/docs/bench/raftkv2_compaction_snap_recovery.txt}"
+mkdir -p "$(dirname "${OUT_WORKLOADS}")" "$(dirname "${OUT_OPS}")"
 
 go build -o bin/raftkv-server ./cmd/raftkv-server
 go build -o bin/raftkv-bench ./cmd/raftkv-bench
@@ -105,6 +105,8 @@ sample_cluster_metrics() {
   local tag="$4"
   local total_rss_kb=0
   local total_cpu_ticks=0
+  local total_io_read_kb=0
+  local total_io_write_kb=0
   for p in "${PIDS[@]:-}"; do
     local rss
     rss="$(awk '/VmRSS:/ {print $2}' "/proc/${p}/status" 2>/dev/null || echo 0)"
@@ -112,12 +114,19 @@ sample_cluster_metrics() {
     local ticks
     ticks="$(awk '{print $14+$15}' "/proc/${p}/stat" 2>/dev/null || echo 0)"
     total_cpu_ticks=$((total_cpu_ticks + ticks))
+    local rbytes wbytes
+    rbytes="$(awk '/^read_bytes:/ {print $2}' "/proc/${p}/io" 2>/dev/null || echo 0)"
+    wbytes="$(awk '/^write_bytes:/ {print $2}' "/proc/${p}/io" 2>/dev/null || echo 0)"
+    total_io_read_kb=$((total_io_read_kb + rbytes / 1024))
+    total_io_write_kb=$((total_io_write_kb + wbytes / 1024))
   done
   local disk_kb
   disk_kb="$(du -sk "${data_root}" | awk '{print $1}')"
   local compact_total="0"
   local storage_disk="0"
   local kv_keys="0"
+  local avg_rep_ms="0"
+  local avg_snap_ms="0"
   for i in $(seq 1 "${nodes}"); do
     local ap=$((base_port + 200 + i))
     local m
@@ -126,10 +135,12 @@ sample_cluster_metrics() {
       compact_total="$(echo "${m}" | awk '/^raftkv_storage_compactions_total / {print $2}')"
       storage_disk="$(echo "${m}" | awk '/^raftkv_storage_disk_bytes / {print $2}')"
       kv_keys="$(echo "${m}" | awk '/^raftkv_kv_keys / {print $2}')"
+      avg_rep_ms="$(echo "${m}" | awk '/^raftkv_raft_append_entries_duration_seconds_sum / {s=$2} /^raftkv_raft_append_entries_duration_seconds_count / {c=$2} END {if (c>0) printf "%.3f", (s/c)*1000; else print "0"}')"
+      avg_snap_ms="$(echo "${m}" | awk '/^raftkv_raft_snapshot_duration_seconds_sum / {s=$2} /^raftkv_raft_snapshot_duration_seconds_count / {c=$2} END {if (c>0) printf "%.3f", (s/c)*1000; else print "0"}')"
       break
     fi
   done
-  echo "TELEMETRY ${tag}: total_rss_kb=${total_rss_kb} cpu_ticks=${total_cpu_ticks} total_data_dir_kb=${disk_kb} leader_keys=${kv_keys:-0} leader_compactions=${compact_total:-0} leader_storage_disk_bytes=${storage_disk:-0}"
+  echo "TELEMETRY ${tag}: total_rss_kb=${total_rss_kb} cpu_ticks=${total_cpu_ticks} io_read_kb=${total_io_read_kb} io_write_kb=${total_io_write_kb} total_data_dir_kb=${disk_kb} leader_keys=${kv_keys:-0} leader_compactions=${compact_total:-0} leader_storage_disk_bytes=${storage_disk:-0} avg_append_rpc_ms=${avg_rep_ms:-0} avg_snap_ms=${avg_snap_ms:-0}"
 }
 
 port_cursor=21000
