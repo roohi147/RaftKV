@@ -1,10 +1,12 @@
 package linearizability
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,8 +14,9 @@ import (
 )
 
 type proxyLink struct {
-	lis    net.Listener
-	target string
+	lis        net.Listener
+	target     string
+	delayNanos atomic.Int64
 
 	mu      sync.Mutex
 	blocked bool
@@ -39,6 +42,10 @@ func newProxyLink(target string) (*proxyLink, error) {
 
 func (p *proxyLink) addr() string {
 	return p.lis.Addr().String()
+}
+
+func (p *proxyLink) setDelay(d time.Duration) {
+	p.delayNanos.Store(d.Nanoseconds())
 }
 
 func (p *proxyLink) setBlocked(blocked bool) {
@@ -132,17 +139,39 @@ func (p *proxyLink) bridge(clientConn net.Conn) {
 	copyWG.Add(1)
 	go func() {
 		defer copyWG.Done()
-		if _, copyErr := io.Copy(upstreamConn, clientConn); copyErr != nil {
+		if copyErr := p.copyStream(upstreamConn, clientConn); copyErr != nil {
 			closeQuietly(upstreamConn)
 		}
 		closeQuietly(upstreamConn)
 	}()
 
-	if _, copyErr := io.Copy(clientConn, upstreamConn); copyErr != nil {
+	if copyErr := p.copyStream(clientConn, upstreamConn); copyErr != nil {
 		closeQuietly(clientConn)
 	}
 	closeQuietly(clientConn)
 	copyWG.Wait()
+}
+
+func (p *proxyLink) copyStream(dst net.Conn, src net.Conn) error {
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if d := time.Duration(p.delayNanos.Load()); d > 0 {
+				time.Sleep(d)
+			}
+			_, werr := dst.Write(buf[:n])
+			if werr != nil {
+				return werr
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			return rerr
+		}
+	}
 }
 
 func closeQuietly(c io.Closer) {
@@ -220,6 +249,18 @@ func (m *tcpProxyMesh) Heal() {
 				continue
 			}
 			m.links[src][dst].setBlocked(false)
+		}
+	}
+}
+
+// SetDelay applies a symmetric forwarding delay across all peer edges.
+func (m *tcpProxyMesh) SetDelay(d time.Duration) {
+	for _, src := range m.ids {
+		for _, dst := range m.ids {
+			if src == dst {
+				continue
+			}
+			m.links[src][dst].setDelay(d)
 		}
 	}
 }

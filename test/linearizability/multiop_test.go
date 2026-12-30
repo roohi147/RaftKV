@@ -26,6 +26,8 @@ const (
 	MultiDelete
 	// MultiScanPrefix scans keys starting with Prefix in sorted order.
 	MultiScanPrefix
+	// MultiScan scans keys in [StartKey, EndKey) bounded by Limit in sorted order.
+	MultiScan
 	// MultiTxn atomically checks ExpectedKey==ExpectedVal (if ExpectPresent) and applies Writes.
 	MultiTxn
 )
@@ -36,6 +38,9 @@ type MultiInput struct {
 	Key           string
 	Value         string
 	Prefix        string
+	StartKey      string
+	EndKey        string
+	Limit         int
 	ExpectedKey   string
 	ExpectedVal   string
 	ExpectPresent bool
@@ -109,13 +114,7 @@ func formatScanPairs(items []client.KVPair) string {
 	return b.String()
 }
 
-func prefixScanEncoded(m map[string]string, prefix string) string {
-	var keys []string
-	for k := range m {
-		if strings.HasPrefix(k, prefix) {
-			keys = append(keys, k)
-		}
-	}
+func formatEncodedKVMap(m map[string]string, keys []string) string {
 	sort.Strings(keys)
 	var b strings.Builder
 	for i, k := range keys {
@@ -129,8 +128,41 @@ func prefixScanEncoded(m map[string]string, prefix string) string {
 	return b.String()
 }
 
+func prefixScanEncoded(m map[string]string, prefix string) string {
+	var keys []string
+	for k := range m {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	return formatEncodedKVMap(m, keys)
+}
+
+func rangeScanEncoded(m map[string]string, startKey, endKey string, limit int) string {
+	var keys []string
+	for k := range m {
+		if (startKey == "" || k >= startKey) && (endKey == "" || k < endKey) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(';')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(m[k])
+	}
+	return b.String()
+}
+
 // MultiKeyModel returns a Porcupine sequential model covering Put, Delete,
-// ScanPrefix, and atomic multi-key Txn operations across multiple keys.
+// Scan, ScanPrefix, and atomic multi-key Txn operations across multiple keys.
 func MultiKeyModel() porcupine.Model {
 	return porcupine.Model{
 		Init: func() any { return "" },
@@ -168,7 +200,7 @@ func MultiKeyModel() porcupine.Model {
 				case MultiDelete:
 					delete(m, in.Key)
 					return true, encodeMap(m)
-				case MultiScanPrefix:
+				case MultiScanPrefix, MultiScan:
 					return true, sStr
 				case MultiTxn:
 					applyTxn()
@@ -191,6 +223,9 @@ func MultiKeyModel() porcupine.Model {
 				return true, encodeMap(m)
 			case MultiScanPrefix:
 				want := prefixScanEncoded(m, in.Prefix)
+				return out.Items == want, sStr
+			case MultiScan:
+				want := rangeScanEncoded(m, in.StartKey, in.EndKey, in.Limit)
 				return out.Items == want, sStr
 			case MultiTxn:
 				ok := applyTxn()
@@ -222,6 +257,8 @@ func MultiKeyModel() porcupine.Model {
 				return fmt.Sprintf("Delete(%q) -> %t%s", in.Key, out.Deleted, suffix)
 			case MultiScanPrefix:
 				return fmt.Sprintf("ScanPrefix(%q) -> [%s]%s", in.Prefix, out.Items, suffix)
+			case MultiScan:
+				return fmt.Sprintf("Scan(%q..%q,%d) -> [%s]%s", in.StartKey, in.EndKey, in.Limit, out.Items, suffix)
 			case MultiTxn:
 				return fmt.Sprintf("Txn(exp %q=%q/%t, %d writes) -> %t%s",
 					in.ExpectedKey, in.ExpectedVal, in.ExpectPresent, len(in.Writes), out.Succeeded, suffix)
@@ -277,21 +314,48 @@ func TestMultiKeyModelRejectsPartialTxnOrStaleScan(t *testing.T) {
 }
 
 func TestLinearizabilityMultiKeyScanAndTxnChaos(t *testing.T) {
-	seed := testSeed(t)
+	baseSeed := testSeed(t)
+	t.Run("crash-snapshot", func(t *testing.T) {
+		runMultiKeyChaos(t, baseSeed, false)
+	})
+	t.Run("delay-partition", func(t *testing.T) {
+		runMultiKeyChaos(t, baseSeed+1, true)
+	})
+}
+
+func runMultiKeyChaos(t *testing.T, seed int64, useDelayPartition bool) {
+	t.Helper()
 	ids := []string{"n1", "n2", "n3"}
 	realRaftAddrs := make(map[string]string, 3)
 	clientAddrs := make(map[string]string, 3)
 	adminAddrs := make(map[string]string, 3)
-	sharedPeers := make([]string, 0, 3)
 	for _, id := range ids {
 		realRaftAddrs[id] = freeAddr(t)
 		clientAddrs[id] = freeAddr(t)
 		adminAddrs[id] = freeAddr(t)
-		sharedPeers = append(sharedPeers, fmt.Sprintf("%s=%s", id, realRaftAddrs[id]))
 	}
-	peersByID := map[string][]string{"n1": sharedPeers, "n2": sharedPeers, "n3": sharedPeers}
 
-	pc := newProcessCluster(t, ids, realRaftAddrs, clientAddrs, adminAddrs, peersByID, 500)
+	var mesh *tcpProxyMesh
+	peersByID := make(map[string][]string, 3)
+	snapThresh := 35
+	if useDelayPartition {
+		mesh = newTCPProxyMesh(t, ids, realRaftAddrs)
+		mesh.SetDelay(8 * time.Millisecond)
+		for _, id := range ids {
+			peersByID[id] = mesh.PeersFor(id)
+		}
+		snapThresh = 10000
+	} else {
+		sharedPeers := make([]string, 0, 3)
+		for _, id := range ids {
+			sharedPeers = append(sharedPeers, fmt.Sprintf("%s=%s", id, realRaftAddrs[id]))
+		}
+		for _, id := range ids {
+			peersByID[id] = sharedPeers
+		}
+	}
+
+	pc := newProcessCluster(t, ids, realRaftAddrs, clientAddrs, adminAddrs, peersByID, snapThresh)
 	for _, id := range ids {
 		pc.StartNode(id)
 	}
@@ -345,7 +409,7 @@ func TestLinearizabilityMultiKeyScanAndTxnChaos(t *testing.T) {
 				var out MultiOutput
 				var opErr error
 
-				switch rng.IntN(4) {
+				switch rng.IntN(6) {
 				case 0:
 					k := keys[rng.IntN(len(keys))]
 					v := fmt.Sprintf("w%d-%d", workerID, step)
@@ -365,6 +429,13 @@ func TestLinearizabilityMultiKeyScanAndTxnChaos(t *testing.T) {
 						out = MultiOutput{Items: formatScanPairs(scanRes.Items)}
 					}
 				case 3:
+					in = MultiInput{Op: MultiScan, StartKey: "p-0", EndKey: "p-2", Limit: 10}
+					scanRes, sErr := cl.Scan(ctx, client.ScanOptions{StartKey: "p-0", EndKey: "p-2", Limit: 10})
+					opErr = sErr
+					if opErr == nil {
+						out = MultiOutput{Items: formatScanPairs(scanRes.Items)}
+					}
+				case 4:
 					v1 := fmt.Sprintf("t%d-%d", workerID, step)
 					v2 := fmt.Sprintf("u%d-%d", workerID, step)
 					in = MultiInput{
@@ -376,6 +447,28 @@ func TestLinearizabilityMultiKeyScanAndTxnChaos(t *testing.T) {
 					}
 					var txRes client.TxnResult
 					txRes, opErr = cl.BeginTxn().
+						Put("p-0", []byte(v1)).
+						Put("p-1", []byte(v2)).
+						Commit(ctx)
+					if opErr == nil {
+						out = MultiOutput{Succeeded: txRes.Succeeded}
+					}
+				case 5:
+					v1 := fmt.Sprintf("c%d-%d", workerID, step)
+					v2 := fmt.Sprintf("d%d-%d", workerID, step)
+					// Use deterministic IfAbsent("p-0") -> populate (p-0, p-1) atomically.
+					in = MultiInput{
+						Op:            MultiTxn,
+						ExpectedKey:   "p-0",
+						ExpectPresent: false,
+						Writes: []KVWrite{
+							{Key: "p-0", Value: v1},
+							{Key: "p-1", Value: v2},
+						},
+					}
+					var txRes client.TxnResult
+					txRes, opErr = cl.BeginTxn().
+						IfAbsent("p-0").
 						Put("p-0", []byte(v1)).
 						Put("p-1", []byte(v2)).
 						Commit(ctx)
@@ -414,10 +507,18 @@ func TestLinearizabilityMultiKeyScanAndTxnChaos(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 	leader := pc.WaitLeader(5 * time.Second)
-	pc.KillNode(leader)
-	pc.WaitLeader(5 * time.Second)
-	time.Sleep(150 * time.Millisecond)
-	pc.StartNode(leader)
+	if useDelayPartition {
+		mesh.Isolate(leader)
+		time.Sleep(450 * time.Millisecond)
+		pc.WaitLeader(5 * time.Second)
+		mesh.SetDelay(0)
+		mesh.Heal()
+	} else {
+		pc.KillNode(leader)
+		pc.WaitLeader(5 * time.Second)
+		time.Sleep(150 * time.Millisecond)
+		pc.StartNode(leader)
+	}
 
 	wg.Wait()
 	close(errCh)
@@ -443,12 +544,14 @@ func TestLinearizabilityMultiKeyScanAndTxnChaos(t *testing.T) {
 
 	model := MultiKeyModel()
 	res, info := porcupine.CheckOperationsVerbose(model, history, 20*time.Second)
-	t.Logf("multiop linearizability seed=%d ops=%d uncertain=%d result=%v", seed, len(history), len(uncertain), res)
+	t.Logf("multiop linearizability seed=%d delay_partition=%t ops=%d uncertain=%d result=%v",
+		seed, useDelayPartition, len(history), len(uncertain), res)
 	if res != porcupine.Ok {
 		htmlName := "porcupine-multiop.html"
 		if visErr := porcupine.VisualizePath(model, info, htmlName); visErr != nil {
 			t.Logf("visualize error: %v", visErr)
 		}
-		t.Fatalf("multi-key Scan+Txn linearizability failed (RAFTKV_SEED=%d res=%v html=%s)", seed, res, htmlName)
+		t.Fatalf("multi-key Scan+Txn linearizability failed (RAFTKV_SEED=%d delay_partition=%t res=%v html=%s)",
+			seed, useDelayPartition, res, htmlName)
 	}
 }
