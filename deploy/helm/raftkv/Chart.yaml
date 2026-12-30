@@ -1,0 +1,14 @@
+apiVersion: v2
+name: raftkv
+description: Strongly consistent Raft-based distributed key-value database with LSM-tree storage
+type: application
+version: 2.0.0
+appVersion: "2.0.0"
+keywords:
+  - raft
+  - consensus
+  - key-value
+  - lsm
+  - distributed-database
+maintainers:
+  - name: RaftKV Maintainers

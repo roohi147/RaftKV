@@ -1,0 +1,9 @@
+RaftKV 2.0 has been deployed!
+
+1. Client service endpoint:
+   {{ include "raftkv.fullname" . }}-client.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.ports.client }}
+
+2. Verify cluster status:
+   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+3. Check readiness / health / metrics on port {{ .Values.ports.admin }} (/healthz, /readyz, /metrics).

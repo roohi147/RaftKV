@@ -1,0 +1,61 @@
+replicaCount: 3
+
+image:
+  repository: ghcr.io/roohi147/raftkv
+  tag: "2.0.0"
+  pullPolicy: IfNotPresent
+
+storageEngine: lsm
+fsync: always
+snapshotThreshold: 10000
+snapshotRetain: 2
+lsmMemtableBytes: 4194304
+lsmCompactionTrigger: 4
+lsmBloomFPRate: 0.01
+lsmSyncWAL: true
+
+ports:
+  raft: 7001
+  client: 8001
+  admin: 9001
+
+persistence:
+  enabled: true
+  storageClassName: ""
+  size: 10Gi
+
+tls:
+  enabled: true
+  existingSecret: raftkv-tls
+  reloadInterval: "30s"
+  expiryWarnWindow: "720h"
+  insecureDev: false
+
+auth:
+  enabled: true
+  existingSecret: raftkv-auth
+  tokenReloadInterval: "5s"
+  protectAdminHTTP: true
+  rateLimitRPS: 500
+  rateLimitBurst: 1000
+  maxConcurrentRequests: 256
+
+pdb:
+  enabled: true
+  maxUnavailable: 1
+
+terminationGracePeriodSeconds: 30
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: 2000m
+    memory: 1Gi
+
+podAntiAffinity: soft
+
+service:
+  type: ClusterIP
+  annotations: {}

@@ -1,0 +1,13 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: raftkv-pdb
+  namespace: raftkv
+  labels:
+    app.kubernetes.io/name: raftkv
+spec:
+  # Keeps quorum (2 of 3) available during voluntary node drains/upgrades.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: raftkv

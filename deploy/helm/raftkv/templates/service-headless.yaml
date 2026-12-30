@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "raftkv.headlessService" . }}
+  labels:
+    {{- include "raftkv.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: {{ include "raftkv.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: raft
+      port: {{ .Values.ports.raft }}
+      targetPort: raft
+    - name: client
+      port: {{ .Values.ports.client }}
+      targetPort: client
+    - name: admin
+      port: {{ .Values.ports.admin }}
+      targetPort: admin

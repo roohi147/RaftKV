@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "raftkv.fullname" . }}-config
+  labels:
+    {{- include "raftkv.labels" . | nindent 4 }}
+data:
+  raftkv.yaml: |
+    raft_addr: ":{{ .Values.ports.raft }}"
+    client_addr: ":{{ .Values.ports.client }}"
+    admin_addr: ":{{ .Values.ports.admin }}"
+    data_dir: "/var/lib/raftkv/data"
+    bootstrap: true
+    heartbeat_interval: "50ms"
+    election_timeout_min: "300ms"
+    election_timeout_max: "600ms"
+    snapshot_threshold: {{ .Values.snapshotThreshold }}
+    snapshot_retain: {{ .Values.snapshotRetain }}
+    wal_segment_size: 67108864
+    fsync: {{ .Values.fsync | quote }}
+    storage_engine: {{ .Values.storageEngine | quote }}
+    lsm_memtable_bytes: {{ .Values.lsmMemtableBytes }}
+    lsm_compaction_trigger: {{ .Values.lsmCompactionTrigger }}
+    lsm_bloom_fp_rate: {{ .Values.lsmBloomFPRate }}
+    lsm_sync_wal: {{ .Values.lsmSyncWAL }}
+    max_append_entries: 512
+    max_append_bytes: 1048576
+    max_inflight_appends: 64
+    raft_rpc_timeout: "120ms"
+    raft_append_timeout: "2s"
+    snapshot_progress_timeout: "10s"
+    snapshot_install_timeout: "60s"
+    request_timeout: "5s"
+    tls:
+      enabled: {{ .Values.tls.enabled }}
+      {{- if .Values.tls.enabled }}
+      ca_file: "/etc/raftkv/tls/ca.crt"
+      cert_file: "/etc/raftkv/tls/tls.crt"
+      key_file: "/etc/raftkv/tls/tls.key"
+      reload_interval: {{ .Values.tls.reloadInterval | quote }}
+      expiry_warn_window: {{ .Values.tls.expiryWarnWindow | quote }}
+      {{- end }}
+    {{- if .Values.auth.enabled }}
+    auth:
+      token_file: "/etc/raftkv/auth/tokens.yaml"
+      token_reload_interval: {{ .Values.auth.tokenReloadInterval | quote }}
+      protect_admin_http: {{ .Values.auth.protectAdminHTTP }}
+      rate_limit_rps: {{ .Values.auth.rateLimitRPS }}
+      rate_limit_burst: {{ .Values.auth.rateLimitBurst }}
+      max_concurrent_requests: {{ .Values.auth.maxConcurrentRequests }}
+    {{- end }}
+    log_level: "info"
+    log_format: "json"
