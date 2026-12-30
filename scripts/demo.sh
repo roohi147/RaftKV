@@ -78,13 +78,18 @@ fi
 
 STATUS_JSON="$(./bin/raftkv --addrs="${ADDRS}" --insecure-dev --json status)"
 LEADER_ID="$(printf '%s' "${STATUS_JSON}" | sed -n 's/.*"leader_id": "\([^"]*\)".*/\1/p')"
+if [ -z "${LEADER_ID}" ]; then
+  printf "${RED}[FAIL]${NC} Initial cluster elected no leader! status=%s\n" "${STATUS_JSON}"
+  exit 1
+fi
 ok "Cluster ready! Initial leader is ${LEADER_ID}"
 printf '%s\n' "${STATUS_JSON}"
 
-log "3/7 Writing 1,000 keys to the cluster..."
-# Use raftkv-bench for rapid seeded puts of 1000 keys or direct fast batch via CLI;
-# drive 1,000 distinct Put operations with 8 concurrent workers and verify exact writes.
-./bin/raftkv-bench \
+log "3/7 Running optional preload benchmark and writing 1,000 deterministic keys..."
+# Optional throughput warmup via raftkv-bench: never hide its exit code silently;
+# report optional benchmark status separately from the mandatory 1,000-key recovery demo.
+PRELOAD_STATUS="PASS"
+if ./bin/raftkv-bench \
   --addrs="${ADDRS}" \
   --clients=8 \
   --warmup=0s \
@@ -93,7 +98,14 @@ log "3/7 Writing 1,000 keys to the cluster..."
   --key-space=1000 \
   --value-size=64 \
   --insecure-dev \
-  --label="demo-preload" >/dev/null 2>&1 || true
+  --label="demo-preload" >"${WORK_DIR}/preload-bench.log" 2>&1; then
+  ok "Optional preload benchmark passed (see ${WORK_DIR}/preload-bench.log in run)."
+else
+  bench_rc=$?
+  PRELOAD_STATUS="WARN (exit=${bench_rc})"
+  warn "Optional preload benchmark failed with exit=${bench_rc} (non-fatal; core recovery demonstration continues):"
+  tail -n 10 "${WORK_DIR}/preload-bench.log" || true
+fi
 
 for i in $(seq 1 1000); do
   if (( i % 250 == 0 )); then
@@ -185,4 +197,4 @@ if [ "${CAUGHT_UP}" -ne 1 ]; then
 fi
 ok "Node ${LEADER_ID} rejoined and caught up (applied_index=${REJOINED_APPLIED}, leader_applied=${LEADER_APPLIED})!"
 echo ""
-printf "${GREEN}[PASS]${NC} Demo completed cleanly with 0 data loss and automatic failover.\n"
+printf "${GREEN}[PASS]${NC} Core failure-and-recovery demo passed (0 data loss, automatic failover, rejoin verified) | Optional preload benchmark: %s\n" "${PRELOAD_STATUS}"
