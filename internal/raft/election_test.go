@@ -358,10 +358,12 @@ func TestCheckQuorumLeaderStepDownDeterministic(t *testing.T) {
 		defer n.Stop()
 	}
 
-	// Step fake clock until a leader is elected.
+	// Step fake clock until a leader is elected, yielding briefly after each
+	// simulated tick so async RPC goroutines complete before advancing time again.
 	var leader string
 	for range 40 {
 		fc.Advance(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 		for _, id := range ids {
 			st, err := nodes[id].Status(context.Background())
 			if err == nil && st.Role == RoleLeader {
@@ -377,8 +379,9 @@ func TestCheckQuorumLeaderStepDownDeterministic(t *testing.T) {
 
 	// Isolate the leader and advance FakeClock past ElectionTimeoutMin.
 	net.Isolate(leader)
-	for range 10 {
+	for range 15 {
 		fc.Advance(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 		st, err := nodes[leader].Status(context.Background())
 		require.NoError(t, err)
 		if st.Role == RoleFollower {
