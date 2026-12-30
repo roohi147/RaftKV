@@ -1,8 +1,8 @@
 {
-  "title": "RaftKV Cluster Overview",
+  "title": "RaftKV 2.0 Cluster & Storage Overview",
   "uid": "raftkv-overview",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "panels": [
     {
@@ -21,41 +21,52 @@
     },
     {
       "id": 3,
-      "title": "Commit & Applied Index",
+      "title": "Commit & Applied Index + Lag",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
       "targets": [
         { "expr": "raftkv_raft_commit_index", "legendFormat": "{{instance}} commit" },
-        { "expr": "raftkv_raft_applied_index", "legendFormat": "{{instance}} applied" }
+        { "expr": "raftkv_raft_applied_index", "legendFormat": "{{instance}} applied" },
+        { "expr": "raftkv_raft_commit_index_lag", "legendFormat": "{{instance}} commit_lag" },
+        { "expr": "raftkv_raft_applied_index_lag", "legendFormat": "{{instance}} applied_lag" }
       ]
     },
     {
       "id": 4,
-      "title": "KV Throughput (ops/sec)",
+      "title": "KV Throughput (ops/sec by op & code)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "targets": [{ "expr": "sum by (op, code) (rate(raftkv_kv_requests_total[1m]))" }]
     },
     {
       "id": 5,
-      "title": "KV Request p95 Latency (s)",
+      "title": "KV Request Latency (p95 / p99 s)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
-      "targets": [{ "expr": "histogram_quantile(0.95, sum by (le, op) (rate(raftkv_kv_request_duration_seconds_bucket[1m])))" }]
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, op) (rate(raftkv_kv_request_duration_seconds_bucket[1m])))", "legendFormat": "p95 {{op}}" },
+        { "expr": "histogram_quantile(0.99, sum by (le, op) (rate(raftkv_kv_request_duration_seconds_bucket[1m])))", "legendFormat": "p99 {{op}}" }
+      ]
     },
     {
       "id": 6,
-      "title": "WAL fsync p99 Latency (s)",
+      "title": "WAL fsync p99 & Election Duration p95 (s)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
-      "targets": [{ "expr": "histogram_quantile(0.99, sum by (le, instance) (rate(raftkv_wal_fsync_duration_seconds_bucket[1m])))" }]
+      "targets": [
+        { "expr": "histogram_quantile(0.99, sum by (le, instance) (rate(raftkv_wal_fsync_duration_seconds_bucket[1m])))", "legendFormat": "fsync p99 {{instance}}" },
+        { "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(raftkv_raft_election_duration_seconds_bucket[5m])))", "legendFormat": "election p95 {{instance}}" }
+      ]
     },
     {
       "id": 7,
-      "title": "Replication Lag (Entries)",
+      "title": "Replication Lag & AppendEntries Failures",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
-      "targets": [{ "expr": "raftkv_peer_replication_lag_entries", "legendFormat": "{{peer}}" }]
+      "targets": [
+        { "expr": "raftkv_peer_replication_lag_entries", "legendFormat": "lag {{peer}}" },
+        { "expr": "sum by (reason) (rate(raftkv_raft_append_entries_failures_total[1m]))", "legendFormat": "ae_fail {{reason}}" }
+      ]
     },
     {
       "id": 8,
@@ -65,6 +76,40 @@
       "targets": [
         { "expr": "max(raftkv_kv_keys)", "legendFormat": "keys" },
         { "expr": "sum(increase(raftkv_raft_leader_changes_total[5m]))", "legendFormat": "leader_changes_5m" }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "LSM Storage Capacity (Memtable / Disk / WAL Bytes)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 24 },
+      "targets": [
+        { "expr": "raftkv_storage_memtable_bytes", "legendFormat": "{{instance}} memtable" },
+        { "expr": "raftkv_storage_disk_bytes", "legendFormat": "{{instance}} sstables" },
+        { "expr": "raftkv_storage_wal_bytes", "legendFormat": "{{instance}} wal" }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "LSM SSTables, Compactions, & Bloom Filter Effectiveness",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 24 },
+      "targets": [
+        { "expr": "raftkv_storage_sstables", "legendFormat": "{{instance}} L{{level}}" },
+        { "expr": "raftkv_storage_bloom_effectiveness_ratio", "legendFormat": "{{instance}} bloom_skip_ratio" },
+        { "expr": "rate(raftkv_storage_compactions_total[5m])", "legendFormat": "{{instance}} compactions/s" }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Snapshot Size, Transfer Throughput, Resumes & Security Denials",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 24 },
+      "targets": [
+        { "expr": "raftkv_snapshot_size_bytes", "legendFormat": "{{instance}} snap_bytes" },
+        { "expr": "rate(raftkv_snapshot_transfer_bytes_total[1m])", "legendFormat": "{{instance}} xfer_B/s" },
+        { "expr": "sum(increase(raftkv_snapshot_transfer_resumes_total[5m]))", "legendFormat": "xfer_resumes_5m" },
+        { "expr": "sum by (outcome) (increase(raftkv_security_failures_total[5m]))", "legendFormat": "sec_{{outcome}}" }
       ]
     }
   ]

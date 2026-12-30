@@ -121,6 +121,7 @@ services:
     container_name: raftkv-prometheus
     volumes:
       - ../prometheus/prometheus.5node.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - raftkv-prom-data:/prometheus
     ports:
       - "9090:9090"

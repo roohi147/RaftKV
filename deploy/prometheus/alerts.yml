@@ -1,0 +1,68 @@
+groups:
+  - name: raftkv.rules
+    rules:
+      - alert: RaftKVNoLeader
+        expr: sum(raftkv_raft_role{role="leader"}) == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "RaftKV cluster has no active leader"
+          description: "No RaftKV node has held role=leader for at least 10 seconds."
+
+      - alert: RaftKVMultipleLeaders
+        expr: sum(raftkv_raft_role{role="leader"}) > 1
+        for: 5s
+        labels:
+          severity: critical
+        annotations:
+          summary: "RaftKV observed multiple active leaders simultaneously"
+          description: "More than one node reports role=leader in the same scrape window."
+
+      - alert: RaftKVHighAppliedLag
+        expr: max(raftkv_raft_applied_index_lag) > 1000
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "RaftKV state-machine apply lag exceeds 1,000 entries"
+
+      - alert: RaftKVFollowerReplicationLag
+        expr: max(raftkv_peer_replication_lag_entries) > 2000
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Follower replication lag exceeds 2,000 entries"
+
+      - alert: RaftKVAppendEntriesFailureRate
+        expr: sum(rate(raftkv_raft_append_entries_failures_total[1m])) > 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High AppendEntries failure/rejection rate on leader"
+
+      - alert: RaftKVSnapshotTransferFailures
+        expr: sum(increase(raftkv_snapshot_transfer_failures_total[5m])) > 2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated InstallSnapshot transfer failures detected"
+
+      - alert: RaftKVLSMImmutableBacklog
+        expr: max(raftkv_storage_immutable_memtables) >= 3
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "LSMEngine immutable memtable flush backlog approaching backpressure limit"
+
+      - alert: RaftKVHighServerErrorRate
+        expr: sum(rate(raftkv_kv_requests_total{code=~"Internal|DataLoss|Unavailable|ResourceExhausted"}[1m])) > 1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated RaftKV 5xx/ResourceExhausted gRPC response rate"

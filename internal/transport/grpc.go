@@ -32,20 +32,22 @@ const (
 
 // GRPCOptions configures a gRPC-backed Raft Transport.
 type GRPCOptions struct {
-	ListenAddr              string
-	Peers                   map[string]string
-	Handler                 Handler
-	ServerCreds             credentials.TransportCredentials
-	DialCreds               credentials.TransportCredentials
-	MaxRecvMsgBytes         int
-	MaxSendMsgBytes         int
-	SnapshotProgressTimeout time.Duration
-	SnapshotInstallTimeout  time.Duration
-	SnapshotStagingDir      string
-	SnapshotStagingMaxBytes int64
-	SnapshotStagingTTL      time.Duration
-	SnapshotChunkSize       int
-	Logger                  *slog.Logger
+	ListenAddr                 string
+	Peers                      map[string]string
+	Handler                    Handler
+	ServerCreds                credentials.TransportCredentials
+	DialCreds                  credentials.TransportCredentials
+	MaxRecvMsgBytes            int
+	MaxSendMsgBytes            int
+	SnapshotProgressTimeout    time.Duration
+	SnapshotInstallTimeout     time.Duration
+	SnapshotStagingDir         string
+	SnapshotStagingMaxBytes    int64
+	SnapshotStagingTTL         time.Duration
+	SnapshotChunkSize          int
+	OnSnapshotTransferProgress func(peerID string, offset, total uint64)
+	OnSnapshotTransferDone     func(peerID string, sentBytes int64, resumed bool, dur time.Duration, failed bool)
+	Logger                     *slog.Logger
 }
 
 // GRPCTransport implements Transport over gRPC with resumable client-streaming InstallSnapshot.
@@ -324,9 +326,18 @@ func (g *GRPCTransport) SendAppendEntries(ctx context.Context, peerID string, re
 // SendInstallSnapshot streams req.Data to peerID in InstallSnapshotChunkSize (1 MiB) chunks,
 // cancelling if chunk progress stalls beyond SnapshotProgressTimeout or if follower installation
 // exceeds SnapshotInstallTimeout after the final chunk.
-func (g *GRPCTransport) SendInstallSnapshot(ctx context.Context, peerID string, req *raftkvv1.InstallSnapshotRequest) (*raftkvv1.InstallSnapshotResponse, error) {
+func (g *GRPCTransport) SendInstallSnapshot(ctx context.Context, peerID string, req *raftkvv1.InstallSnapshotRequest) (_ *raftkvv1.InstallSnapshotResponse, retErr error) {
+	xferStart := time.Now()
 	data := req.GetData()
 	total := len(data)
+	var sentBytes int64
+	resumed := false
+	startedTransfer := false
+	defer func() {
+		if startedTransfer && g.opts.OnSnapshotTransferDone != nil {
+			g.opts.OnSnapshotTransferDone(peerID, sentBytes, resumed, time.Since(xferStart), retErr != nil)
+		}
+	}()
 	maxBytes := g.maxSnapBytes
 	if maxBytes <= 0 {
 		maxBytes = maxStreamSnapshotBytes
@@ -371,9 +382,11 @@ func (g *GRPCTransport) SendInstallSnapshot(ctx context.Context, peerID string, 
 			}
 			if stResp.GetExists() && stResp.GetAcceptedOffset() <= uint64(total) { //nolint:gosec // bounded
 				startOffset = int(stResp.GetAcceptedOffset()) //nolint:gosec // <= total
+				resumed = startOffset > 0
 			}
 		}
 	}
+	startedTransfer = true
 
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	progressCh := make(chan struct{}, 1)
@@ -494,6 +507,10 @@ func (g *GRPCTransport) SendInstallSnapshot(ctx context.Context, peerID string, 
 				return stream.CloseAndRecv()
 			}
 			return nil, serr
+		}
+		sentBytes += int64(len(payload))
+		if g.opts.OnSnapshotTransferProgress != nil && total > 0 {
+			g.opts.OnSnapshotTransferProgress(peerID, uint64(end), uint64(total)) //nolint:gosec // end,total >= 0
 		}
 		chunkSeq++
 		notifyProgress()

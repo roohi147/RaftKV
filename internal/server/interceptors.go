@@ -40,6 +40,7 @@ type InterceptorConfig struct {
 	RateLimiter        *security.RateLimiter
 	ConcurrencyLimiter *security.ConcurrencyLimiter
 	AuditLogger        *security.AuditLogger
+	OnSecurityDenial   func(outcome string)
 	MetricsFn          MetricsRecorder
 	SkipAuthPaths      map[string]bool
 }
@@ -89,6 +90,9 @@ func BuildServerOptions(cfg InterceptorConfig, extra ...grpc.ServerOption) []grp
 
 		if cfg.ConcurrencyLimiter != nil {
 			if !cfg.ConcurrencyLimiter.TryAcquire() {
+				if cfg.OnSecurityDenial != nil {
+					cfg.OnSecurityDenial("concurrency_limited")
+				}
 				return nil, status.Error(codes.ResourceExhausted, "server max concurrent requests exceeded")
 			}
 			defer cfg.ConcurrencyLimiter.Release()
@@ -96,9 +100,15 @@ func BuildServerOptions(cfg InterceptorConfig, extra ...grpc.ServerOption) []grp
 
 		ctx, authErr := authenticateRPC(ctx, cfg, reqID, info.FullMethod)
 		if authErr != nil {
+			if cfg.OnSecurityDenial != nil {
+				cfg.OnSecurityDenial("denied")
+			}
 			return nil, authErr
 		}
 		if cfg.RateLimiter != nil && !cfg.RateLimiter.Allow(rateLimitKey(ctx)) {
+			if cfg.OnSecurityDenial != nil {
+				cfg.OnSecurityDenial("rate_limited")
+			}
 			auditRPC(cfg.AuditLogger, ctx, reqID, info.FullMethod, "denied", "rate limit exceeded")
 			return nil, status.Error(codes.ResourceExhausted, "rate limit exceeded")
 		}
@@ -139,6 +149,9 @@ func BuildServerOptions(cfg InterceptorConfig, extra ...grpc.ServerOption) []grp
 
 		if cfg.ConcurrencyLimiter != nil {
 			if !cfg.ConcurrencyLimiter.TryAcquire() {
+				if cfg.OnSecurityDenial != nil {
+					cfg.OnSecurityDenial("concurrency_limited")
+				}
 				return status.Error(codes.ResourceExhausted, "server max concurrent requests exceeded")
 			}
 			defer cfg.ConcurrencyLimiter.Release()
@@ -147,9 +160,15 @@ func BuildServerOptions(cfg InterceptorConfig, extra ...grpc.ServerOption) []grp
 		authCtx := context.WithValue(ss.Context(), requestIDKey{}, reqID)
 		authCtx, authErr := authenticateRPC(authCtx, cfg, reqID, info.FullMethod)
 		if authErr != nil {
+			if cfg.OnSecurityDenial != nil {
+				cfg.OnSecurityDenial("denied")
+			}
 			return authErr
 		}
 		if cfg.RateLimiter != nil && !cfg.RateLimiter.Allow(rateLimitKey(authCtx)) {
+			if cfg.OnSecurityDenial != nil {
+				cfg.OnSecurityDenial("rate_limited")
+			}
 			auditRPC(cfg.AuditLogger, authCtx, reqID, info.FullMethod, "denied", "rate limit exceeded")
 			return status.Error(codes.ResourceExhausted, "rate limit exceeded")
 		}

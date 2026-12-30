@@ -152,10 +152,12 @@ type Config struct {
 	ApplyCh            chan<- ApplyMsg
 	Logger             *slog.Logger
 
-	OnElection         func()
-	OnLeaderChange     func(leaderID string)
-	OnAppendEntriesRPC func(time.Duration)
-	OnSnapshot         func(time.Duration)
+	OnElection             func()
+	OnElectionDuration     func(time.Duration)
+	OnLeaderChange         func(leaderID string)
+	OnAppendEntriesRPC     func(time.Duration)
+	OnAppendEntriesFailure func(reason string)
+	OnSnapshot             func(time.Duration)
 }
 
 // Status is a thread-safe snapshot of a Node's consensus state.

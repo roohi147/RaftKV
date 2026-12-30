@@ -305,6 +305,11 @@ func (s *Store) Len() int {
 	return int(s.eng.Stats().KeysApprox) //nolint:gosec // cluster key count
 }
 
+// Stats returns a point-in-time telemetry snapshot from the underlying storage engine.
+func (s *Store) Stats() storage.EngineStats {
+	return s.eng.Stats()
+}
+
 // DedupLen returns the number of active client sessions in the dedup table.
 func (s *Store) DedupLen() int {
 	s.mu.RLock()

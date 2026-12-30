@@ -304,7 +304,13 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		SnapshotProgressTimeout: cfg.SnapshotProgressTimeout,
 		SnapshotInstallTimeout:  cfg.SnapshotInstallTimeout,
 		SnapshotStagingDir:      filepath.Join(snapDir, "staging"),
-		Logger:                  opts.Logger,
+		OnSnapshotTransferProgress: func(peerID string, offset, total uint64) {
+			if total > 0 {
+				mReg.SetSnapshotTransferProgress(peerID, float64(offset)/float64(total))
+			}
+		},
+		OnSnapshotTransferDone: mReg.ObserveSnapshotTransfer,
+		Logger:                 opts.Logger,
 	})
 	if err != nil {
 		cleanupOnErr()
@@ -339,11 +345,13 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		ApplyCh:            applyCh,
 		Logger:             opts.Logger,
 		OnElection:         mReg.IncElections,
+		OnElectionDuration: mReg.ObserveElectionDuration,
 		OnLeaderChange: func(_ string) {
 			mReg.IncLeaderChanges()
 		},
-		OnAppendEntriesRPC: mReg.ObserveAppendEntries,
-		OnSnapshot:         mReg.ObserveSnapshot,
+		OnAppendEntriesRPC:     mReg.ObserveAppendEntries,
+		OnAppendEntriesFailure: mReg.IncAppendEntriesFailure,
+		OnSnapshot:             mReg.ObserveSnapshot,
 	})
 	if err != nil {
 		cleanupOnErr()
@@ -408,6 +416,7 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		RateLimiter:        rateLimiter,
 		ConcurrencyLimiter: concLimiter,
 		AuditLogger:        auditLogger,
+		OnSecurityDenial:   mReg.IncSecurityDenial,
 		MetricsFn:          metricsFn,
 	}, extraOpts...)
 	grpcSrv := grpc.NewServer(srvOpts...)
@@ -826,7 +835,9 @@ func (rt *NodeRuntime) publishMetrics() {
 	rt.metricsReg.SetRole(st.Role.String())
 	rt.metricsReg.SetCommitIndex(st.CommitIndex)
 	rt.metricsReg.SetAppliedIndex(st.LastApplied)
+	rt.metricsReg.SetIndexLags(st.LastLogIndex, st.CommitIndex, st.LastApplied)
 	rt.metricsReg.SetKVKeys(rt.store.Len())
+	rt.metricsReg.UpdateStorageStats(rt.store.Stats())
 	if st.Role == raft.RoleLeader {
 		for _, m := range st.Members {
 			if m.ID == st.ID {
@@ -865,6 +876,9 @@ func (rt *NodeRuntime) captureStoreSnapshot() (idx uint64, term uint64, members 
 	body, err = imm.Encode()
 	if err != nil {
 		return 0, 0, nil, nil, err
+	}
+	if rt.metricsReg != nil {
+		rt.metricsReg.SetSnapshotSize(int64(len(body)))
 	}
 	return idx, term, members, body, nil
 }

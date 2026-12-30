@@ -213,16 +213,28 @@ func (c *Client) CommitTxn(ctx context.Context, conditions []*raftkvv1.TxnCondit
 	return out, err
 }
 
+// Stats captures cumulative client-side request, retry, error, and latency counters.
+type Stats struct {
+	Requests          uint64
+	Retries           uint64
+	Errors            uint64
+	TotalLatencyNanos int64
+}
+
 // Client is a thread-safe RaftKV client with leader caching, redirect
 // following, and exactly-once retry semantics via (client_id, seq).
 type Client struct {
-	seeds       []string
-	clientID    string
-	seq         atomic.Uint64
-	baseBackoff time.Duration
-	maxBackoff  time.Duration
-	maxAttempts int
-	rpcTimeout  time.Duration
+	seeds         []string
+	clientID      string
+	seq           atomic.Uint64
+	reqsStat      atomic.Uint64
+	retriesStat   atomic.Uint64
+	errorsStat    atomic.Uint64
+	latencyNsStat atomic.Int64
+	baseBackoff   time.Duration
+	maxBackoff    time.Duration
+	maxAttempts   int
+	rpcTimeout    time.Duration
 
 	dialCreds   credentials.TransportCredentials
 	perRPCCreds credentials.PerRPCCredentials
@@ -714,9 +726,19 @@ func (c *Client) withRetry(ctx context.Context, fn func(context.Context, raftkvv
 }
 
 func (c *Client) retryLoop(ctx context.Context, fn func(context.Context, *grpc.ClientConn) error) error {
+	start := time.Now()
+	c.reqsStat.Add(1)
+	defer func() {
+		c.latencyNsStat.Add(time.Since(start).Nanoseconds())
+	}()
+
 	var lastErr error
 	for attempt := range c.maxAttempts {
+		if attempt > 0 {
+			c.retriesStat.Add(1)
+		}
 		if ctx.Err() != nil {
+			c.errorsStat.Add(1)
 			return ctx.Err()
 		}
 		addr := c.pickTarget()
@@ -733,6 +755,7 @@ func (c *Client) retryLoop(ctx context.Context, fn func(context.Context, *grpc.C
 			}
 			lastErr = callErr
 			if !isRetryableRPCError(callErr) {
+				c.errorsStat.Add(1)
 				return callErr
 			}
 			c.updateLeaderFromErr(ctx, addr, callErr)
@@ -747,10 +770,24 @@ func (c *Client) retryLoop(ctx context.Context, fn func(context.Context, *grpc.C
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
+			c.errorsStat.Add(1)
 			return ctx.Err()
 		}
 	}
+	if lastErr != nil {
+		c.errorsStat.Add(1)
+	}
 	return lastErr
+}
+
+// Stats returns a point-in-time snapshot of client request, retry, error, and latency counters.
+func (c *Client) Stats() Stats {
+	return Stats{
+		Requests:          c.reqsStat.Load(),
+		Retries:           c.retriesStat.Load(),
+		Errors:            c.errorsStat.Load(),
+		TotalLatencyNanos: c.latencyNsStat.Load(),
+	}
 }
 
 func (c *Client) pickTarget() string {

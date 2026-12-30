@@ -78,6 +78,7 @@ type Node struct {
 	preVotesGranted   map[string]bool
 	votesGranted      map[string]bool
 	lastLeaderContact time.Time
+	electionStartAt   time.Time
 	becameLeaderAt    time.Time
 	lastPeerAck       map[string]time.Time
 	appendErrStreak   map[string]int
@@ -1107,6 +1108,7 @@ func (n *Node) startElection() {
 	n.currentTerm++
 	n.votedFor = n.cfg.ID
 	n.leaderID = ""
+	n.electionStartAt = n.cfg.Clock.Now()
 	if n.cfg.OnElection != nil {
 		n.cfg.OnElection()
 	}
@@ -1142,6 +1144,10 @@ func (n *Node) becomeLeader() {
 	n.setLeader(n.cfg.ID)
 	now := n.cfg.Clock.Now()
 	n.becameLeaderAt = now
+	if !n.electionStartAt.IsZero() && n.cfg.OnElectionDuration != nil {
+		n.cfg.OnElectionDuration(now.Sub(n.electionStartAt))
+		n.electionStartAt = time.Time{}
+	}
 	clear(n.lastPeerAck)
 	n.lastPeerAck[n.cfg.ID] = now
 	for peerID, granted := range n.votesGranted {
@@ -1460,6 +1466,13 @@ func (n *Node) handleAppendEntries(req *raftkvv1.AppendEntriesRequest) *raftkvv1
 
 func (n *Node) handleAppendEntriesResp(m aeRespMsg) {
 	if m.err != nil {
+		if n.cfg.OnAppendEntriesFailure != nil {
+			if errors.Is(m.err, context.DeadlineExceeded) {
+				n.cfg.OnAppendEntriesFailure("timeout")
+			} else {
+				n.cfg.OnAppendEntriesFailure("transport")
+			}
+		}
 		if n.role == RoleLeader && m.reqTerm == n.currentTerm {
 			if n.inflight[m.peerID] > 0 {
 				n.inflight[m.peerID]--
@@ -1528,6 +1541,9 @@ func (n *Node) handleAppendEntriesResp(m aeRespMsg) {
 	// Ignore stale out-of-order rejection behind already-confirmed matchIndex.
 	if m.prevLogIndex < n.matchIndex[m.peerID] {
 		return
+	}
+	if n.cfg.OnAppendEntriesFailure != nil {
+		n.cfg.OnAppendEntriesFailure("rejected")
 	}
 
 	// Fast backtracking (§5.3 / Dissertation): jump across an entire conflicting term in one RTT.
