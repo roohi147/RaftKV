@@ -39,3 +39,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `Scan`, `ScanPrefix`, and `ScanAll` in `pkg/client` and `raftkv scan` / `raftkv scan-prefix` CLI commands.
 - RaftKV 2.0 Phase 3 (`feat/raftkv-2.0`):
   - Added single-entry replicated atomic multi-key transactions (`COMMAND_TYPE_TXN`, `KVService.Txn`) with `EXISTS` / `VALUE` preconditions, atomic multi-key `Put`/`Delete` execution via `storage.Engine.ApplyBatch`, `KVSM` v2 snapshot dedup continuity, `client.BeginTxn()`/`CommitTxn`/`Abort`, `raftkv txn` CLI, and `docs/TRANSACTIONS.md`.
+- RaftKV 2.0 Phase 4 (`feat/raftkv-2.0`):
+  - Added `kv.Store.CaptureImmutableSnapshot()` (`O(1)` lock-free `StorageSnapshot` + metadata capture, `205.5 ns/op` vs `3.69 ms/op` full encode at 5,000 keys) and offloaded periodic snapshot encoding & `raftNode.Snapshot` calls from `applyWorker` onto a bounded background goroutine (`periodicSnapRunning`) with clean `Stop()` cancellation and idempotency.

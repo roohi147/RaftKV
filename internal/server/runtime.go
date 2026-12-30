@@ -98,13 +98,19 @@ type NodeRuntime struct {
 	scanSnaps      map[uint64]*scanSnapSession
 	nextScanSnapID uint64
 
-	cachedTerm atomic.Uint64
-	cachedRole atomic.Value // string
-	stopping   atomic.Bool
-	storageErr atomic.Pointer[error]
+	cachedTerm          atomic.Uint64
+	cachedRole          atomic.Value // string
+	stopping            atomic.Bool
+	storageErr          atomic.Pointer[error]
+	periodicSnapRunning atomic.Bool
 
 	applyStopCh chan struct{}
+	snapCtx     context.Context
+	snapCancel  context.CancelFunc
+	snapWg      sync.WaitGroup
 	wg          sync.WaitGroup
+	stopOnce    sync.Once
+	stopErr     error
 }
 
 // NewNodeRuntime initializes all node subsystems from cfg and opens durable WAL
@@ -227,6 +233,7 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		clientAddrs[k] = v
 	}
 
+	snapCtx, snapCancel := context.WithCancel(context.Background())
 	rt := &NodeRuntime{
 		cfg:              cfg,
 		clientAddrs:      clientAddrs,
@@ -245,6 +252,8 @@ func NewNodeRuntime(opts RuntimeOptions) (*NodeRuntime, error) {
 		recentApplied:    make(map[uint64]applyOutcome),
 		scanSnaps:        make(map[uint64]*scanSnapSession),
 		applyStopCh:      make(chan struct{}),
+		snapCtx:          snapCtx,
+		snapCancel:       snapCancel,
 	}
 	rt.cachedRole.Store(raft.RoleFollower.String())
 
@@ -407,8 +416,15 @@ func (rt *NodeRuntime) Start() error {
 
 // Stop gracefully drains client RPCs, transfers leadership if leader, stops
 // Raft and transport, flushes + closes WAL, and waits for all internal
-// goroutines to exit.
+// goroutines to exit. Safe to invoke multiple times.
 func (rt *NodeRuntime) Stop(ctx context.Context) error {
+	rt.stopOnce.Do(func() {
+		rt.stopErr = rt.doStop(ctx)
+	})
+	return rt.stopErr
+}
+
+func (rt *NodeRuntime) doStop(ctx context.Context) error {
 	rt.stopping.Store(true)
 	rt.failAllWaiters(status.Error(codes.Unavailable, "server shutting down"))
 
@@ -458,8 +474,12 @@ func (rt *NodeRuntime) Stop(ctx context.Context) error {
 		}
 	}
 
+	if rt.snapCancel != nil {
+		rt.snapCancel()
+	}
 	rt.raftNode.Stop()
 	close(rt.applyStopCh)
+	rt.snapWg.Wait()
 	rt.wg.Wait()
 	rt.releaseAllScanSnapshots()
 
@@ -748,23 +768,31 @@ func (rt *NodeRuntime) publishMetrics() {
 	}
 }
 
-// captureStoreSnapshot captures the KV state machine bytes, membership, and
-// applied (index, term) atomically under applyExecMu -> mu so manual snapshots
-// and backups never pair state with an older or newer index.
-func (rt *NodeRuntime) captureStoreSnapshot() (uint64, uint64, []snapshot.Member, []byte, error) {
+// captureStoreSnapshot captures the KV state machine view, membership, and
+// applied (index, term) atomically under applyExecMu -> mu, then releases all
+// runtime locks before encoding snapshot bytes.
+func (rt *NodeRuntime) captureStoreSnapshot() (idx uint64, term uint64, members []snapshot.Member, body []byte, retErr error) {
 	rt.applyExecMu.Lock()
-	defer rt.applyExecMu.Unlock()
+	imm, err := rt.store.CaptureImmutableSnapshot()
+	if err != nil {
+		rt.applyExecMu.Unlock()
+		return 0, 0, nil, nil, err
+	}
+	members = rt.store.Membership()
 
-	body, err := rt.store.Snapshot()
+	rt.mu.Lock()
+	idx = rt.appliedIdx
+	term = rt.appliedTerm
+	rt.mu.Unlock()
+	rt.applyExecMu.Unlock()
+
+	defer func() {
+		retErr = errors.Join(retErr, imm.Release())
+	}()
+	body, err = imm.Encode()
 	if err != nil {
 		return 0, 0, nil, nil, err
 	}
-	members := rt.store.Membership()
-
-	rt.mu.Lock()
-	idx := rt.appliedIdx
-	term := rt.appliedTerm
-	rt.mu.Unlock()
 	return idx, term, members, body, nil
 }
 
@@ -891,28 +919,55 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 	rt.mu.Unlock()
 
 	var (
-		body    []byte
+		immSnap *kv.ImmutableSnapshot
 		snapErr error
 	)
-	if takeSnap {
-		body, snapErr = rt.store.Snapshot()
+	if takeSnap && rt.periodicSnapRunning.CompareAndSwap(false, true) {
+		immSnap, snapErr = rt.store.CaptureImmutableSnapshot()
+		if snapErr != nil {
+			rt.periodicSnapRunning.Store(false)
+		}
 	}
 	rt.applyExecMu.Unlock()
 
-	if takeSnap {
-		if snapErr != nil {
-			rt.logger.Error("server: encode snapshot failed", "index", msg.CommandIndex, "err", snapErr)
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := rt.raftNode.Snapshot(ctx, msg.CommandIndex, body); err != nil {
-			if errors.Is(err, raft.ErrSnapshotDeferred) || errors.Is(err, raft.ErrSnapshotInProgress) {
-				rt.logger.Info("server: skipped periodic raft snapshot", "index", msg.CommandIndex, "reason", err)
-			} else {
-				rt.logger.Warn("server: periodic raft snapshot failed", "index", msg.CommandIndex, "err", err)
+	if snapErr != nil {
+		rt.logger.Error("server: capture immutable snapshot failed", "index", msg.CommandIndex, "err", snapErr)
+		return
+	}
+	if immSnap != nil {
+		snapIdx := msg.CommandIndex
+		rt.snapWg.Add(1)
+		go func() {
+			defer rt.snapWg.Done()
+			defer rt.periodicSnapRunning.Store(false)
+
+			body, encErr := immSnap.Encode()
+			relErr := immSnap.Release()
+			if encErr != nil || relErr != nil {
+				rt.logger.Error("server: encode background snapshot failed", "index", snapIdx, "err", errors.Join(encErr, relErr))
+				return
 			}
-		}
-		cancel()
+			snapCtx := rt.snapCtx
+			if snapCtx == nil {
+				snapCtx = context.Background()
+			}
+			if rt.stopping.Load() || snapCtx.Err() != nil {
+				return
+			}
+
+			ctx, cancel := context.WithTimeout(snapCtx, 10*time.Second)
+			defer cancel()
+			if err := rt.raftNode.Snapshot(ctx, snapIdx, body); err != nil {
+				switch {
+				case errors.Is(err, raft.ErrSnapshotDeferred), errors.Is(err, raft.ErrSnapshotInProgress):
+					rt.logger.Info("server: skipped periodic raft snapshot", "index", snapIdx, "reason", err)
+				case errors.Is(err, context.Canceled), errors.Is(err, raft.ErrNodeStopped):
+					// Shutdown or cancellation in progress.
+				default:
+					rt.logger.Warn("server: periodic raft snapshot failed", "index", snapIdx, "err", err)
+				}
+			}
+		}()
 	}
 }
 

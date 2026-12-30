@@ -612,9 +612,22 @@ func (s *Store) evictSessionByIDLocked(cid string) {
 	delete(s.dedup, cid)
 }
 
-// Snapshot serializes the full KV dataset, client dedup table, and membership
-// deterministically from a pinned point-in-time StorageSnapshot.
-func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
+// ImmutableSnapshot captures a consistent point-in-time view of KV entries,
+// client dedup sessions, and cluster membership without serializing on the apply path.
+// Callers must invoke Encode and/or Release when done.
+type ImmutableSnapshot struct {
+	engSnap   storage.StorageSnapshot
+	clients   []string
+	dedupCopy map[string]DedupEntry
+	members   []snapshot.Member
+	estHeader int
+	mu        sync.Mutex
+	released  bool
+}
+
+// CaptureImmutableSnapshot grabs an immutable StorageSnapshot and metadata copies
+// under Store's lock in O(1) without scanning or sorting the dataset.
+func (s *Store) CaptureImmutableSnapshot() (*ImmutableSnapshot, error) {
 	s.mu.RLock()
 	engSnap, err := s.eng.Snapshot()
 	if err != nil {
@@ -622,7 +635,7 @@ func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
 		return nil, err
 	}
 
-	estSize := 4 + 2 + 4 + 4 + 4 // magic + ver + 3x section counts
+	estHeader := 4 + 2 + 4 + 4 + 4
 	clients := make([]string, 0, len(s.dedup))
 	dedupCopy := make(map[string]DedupEntry, len(s.dedup))
 	for cid, node := range s.dedup {
@@ -632,24 +645,41 @@ func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
 			LastActiveUnixNano: node.entry.LastActiveUnixNano,
 			LastResult:         cloneResult(node.entry.LastResult),
 		}
-		estSize += 4 + len(cid) + 8 + 8 + 4 + 4 + len(node.entry.LastResult.CurrentValue)
+		estHeader += 4 + len(cid) + 8 + 8 + 4 + 4 + len(node.entry.LastResult.CurrentValue) + 1 + 4 + 4 + len(node.entry.LastResult.TxnFailedKey)
 	}
 	members := make([]snapshot.Member, len(s.membership))
 	copy(members, s.membership)
 	for _, m := range members {
-		estSize += 4 + len(m.ID) + 4 + len(m.RaftAddr) + 1
+		estHeader += 4 + len(m.ID) + 4 + len(m.RaftAddr) + 1
 	}
 	s.mu.RUnlock()
-	defer func() {
-		retErr = errors.Join(retErr, engSnap.Release())
-	}()
+
+	return &ImmutableSnapshot{
+		engSnap:   engSnap,
+		clients:   clients,
+		dedupCopy: dedupCopy,
+		members:   members,
+		estHeader: estHeader,
+	}, nil
+}
+
+// Encode streams the immutable snapshot into KVSM binary bytes without holding Store locks.
+func (is *ImmutableSnapshot) Encode() ([]byte, error) {
+	is.mu.Lock()
+	if is.released || is.engSnap == nil {
+		is.mu.Unlock()
+		return nil, storage.ErrClosed
+	}
+	engSnap := is.engSnap
+	is.mu.Unlock()
 
 	items, err := engSnap.Scan("", "", 0)
 	if err != nil {
 		return nil, err
 	}
-	for _, kv := range items {
-		estSize += 4 + len(kv.Key) + 4 + len(kv.Value)
+	estSize := is.estHeader
+	for _, item := range items {
+		estSize += 4 + len(item.Key) + 4 + len(item.Value)
 	}
 
 	var buf bytes.Buffer
@@ -665,10 +695,11 @@ func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
 	}
 
 	// 2. Deterministic Dedup table.
+	clients := append([]string(nil), is.clients...)
 	sort.Strings(clients)
 	writeU32(&buf, uint32(len(clients))) //nolint:gosec // session count fits uint32
 	for _, cid := range clients {
-		entry := dedupCopy[cid]
+		entry := is.dedupCopy[cid]
 		writeBytes(&buf, []byte(cid))
 		writeU64(&buf, entry.LastSeq)
 		writeU64(&buf, uint64(entry.LastActiveUnixNano)) //nolint:gosec // preserving signed int64 bits
@@ -683,6 +714,7 @@ func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
 	}
 
 	// 3. Deterministic cluster membership.
+	members := append([]snapshot.Member(nil), is.members...)
 	sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
 	writeU32(&buf, uint32(len(members))) //nolint:gosec // member count fits uint32
 	for _, m := range members {
@@ -692,6 +724,36 @@ func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
 	}
 
 	return buf.Bytes(), nil
+}
+
+// Release unpins the underlying StorageSnapshot handle.
+func (is *ImmutableSnapshot) Release() error {
+	is.mu.Lock()
+	if is.released {
+		is.mu.Unlock()
+		return nil
+	}
+	is.released = true
+	engSnap := is.engSnap
+	is.engSnap = nil
+	is.mu.Unlock()
+	if engSnap == nil {
+		return nil
+	}
+	return engSnap.Release()
+}
+
+// Snapshot serializes the full KV dataset, client dedup table, and membership
+// deterministically from a pinned point-in-time StorageSnapshot.
+func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
+	imm, err := s.CaptureImmutableSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, imm.Release())
+	}()
+	return imm.Encode()
 }
 
 // Restore atomically replaces the storage engine state, dedup table, and membership
