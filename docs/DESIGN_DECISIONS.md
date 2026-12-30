@@ -84,3 +84,57 @@ This document records the major architectural decisions in **RaftKV**, including
 - **Decision:** Assign every client session a UUID v4 `client_id` and monotonic `seq`. The `kv.Store` tracks `{LastSeq, LastResult, LastActiveUnixNano}` per client inside replicated state and snapshots (including cached deterministic `CAS` mismatches). Idle sessions > 1 hour expire **deterministically** using the leader's replicated entry `TimestampUnixNano`, never follower wall-clock time.
 - **Alternatives:** Best-effort at-least-once retries, or TTL expiry using local `time.Now()` during apply.
 - **Consequences:** Enforces idempotent retry semantics across client retries and leader failovers (verified in duplicate-retry integration tests and 20 real-process Porcupine linearizability chaos runs), with identical state convergence across replicas regardless of clock skew.
+
+---
+
+## ADR-10: Pluggable `storage.Engine` with `LSMEngine` & Separate Storage WAL (`internal/storage`)
+
+- **Context:** Keeping all state solely in RAM limits database capacity and prevents ordered range queries. Reusing third-party embedded DBs (`Badger`, `Pebble`) was ruled out to keep zero external storage dependencies.
+- **Decision:** Introduce `storage.Engine` supporting both `MemoryEngine` (COW B-tree, `O(1)` lock-free snapshots) and a custom disk-backed `LSMEngine` (skiplist Memtable, CRC32C storage WAL, 4 KiB CRC-block SSTables + sparse indexes + Bloom filters, atomic `MANIFEST`, refcounted L0->L1 compaction). Keep Raft's consensus WAL (`data_dir/wal`) strictly separate from LSMEngine's WAL (`data_dir/engine/wal`), with atomic `ApplyAt` storing `KV + dedup + membership + __raft/applied` together for idempotent replay.
+- **Alternatives:** Extending `internal/wal` directly to store KV values (would couple consensus log compaction/truncation with LSM compaction).
+- **Consequences:** Clean separation between consensus durability and state-machine durability; deterministic state-machine execution on both `memory` and `lsm`; background SSTable compaction never blocks or deletes SSTables pinned by live scans or background snapshot encoders.
+
+---
+
+## ADR-11: CRC32C Pagination Tokens & Server-Pinned Snapshot Scan Sessions (`internal/server`)
+
+- **Context:** Large range queries (`Scan`, `ScanPrefix`) should support bounded pages without transferring entire datasets or exposing tampered cursors across unrelated key ranges.
+- **Decision:** Encode pagination state into `scanToken` frames protected with a range-hash (`computeScanRangeHash`) and Castagnoli CRC32C (`encodeScanToken`). Linearizable `ReadIndex` guards entry reads; optional `consistent_snapshot=true` pins an `O(1)` `StorageSnapshot` on the leader (capped at 64 sessions, 60s TTL, auto-released on final page or shutdown).
+- **Alternatives:** Stateless single-shot full scans or unauthenticated Base64 cursors.
+- **Consequences:** Prevents cross-range cursor spoofing (`InvalidArgument`), bounds per-RPC memory, and delivers repeatable point-in-time multi-page reads across concurrent writes. Trade-off: consistent multi-page scans pin leader snapshot handles briefly until completed or expired.
+
+---
+
+## ADR-12: Single-Entry Replicated Atomic Multi-Key Transactions (`internal/kv`, `kv.proto`)
+
+- **Context:** Clients updating related keys need conditional atomic commits (balance transfers, invariant checks) across multiple keys.
+- **Decision:** Replicate `CmdTxn` (bounded preconditions `EXISTS`/`VALUE` + mutations `PUT`/`DELETE`) as a **single Raft log entry** and apply mutations atomically via `storage.Engine.ApplyBatch`, caching `(TxnSucceeded, TxnAppliedOps, TxnFailedKey)` in the `(client_id, seq)` dedup table.
+- **Alternatives:** Interactive multi-round 2PC / OCC over multiple log entries inside a single Raft group.
+- **Consequences:** Guarantees strict serializability across all keys in one consensus round-trip without distributed deadlocks or two-phase lock management. Trade-off: condition/mutation sets must fit within `max_txn_conditions=64` and `max_txn_ops=64` in one cluster RPC.
+
+---
+
+## ADR-13: O(1) Lock-Free Immutable Snapshot Capture (`CaptureImmutableSnapshot`)
+
+- **Context:** Synchronous snapshot sorting & encoding on `applyWorker` stalled subsequent Raft applies for milliseconds on larger state sizes.
+- **Decision:** `kv.Store.CaptureImmutableSnapshot` captures a COW/refcounted `storage.StorageSnapshot` handle, membership slice, and `(appliedIdx, appliedTerm)` under `applyExecMu -> mu` (`~205.5 ns/op` at 5,000 keys), immediately releasing all runtime locks before delegating encoding and `raftNode.Snapshot` persistence to a bounded background worker (`periodicSnapRunning`).
+- **Alternatives:** Blocking `applyWorker` or deep-copying maps synchronously on the apply loop.
+- **Consequences:** State-machine apply latency stays insulated from large snapshot serialization overhead while preserving exact index-state consistency (`captureStoreSnapshot` + `applyExecMu`).
+
+---
+
+## ADR-14: Persistent Chunk Staging for Resumable `InstallSnapshot` (`internal/snapshot/staging.go`, `internal/transport`)
+
+- **Context:** Network interruptions near the end of multi-hundred-MB `InstallSnapshot` streams forced restarts from byte 0.
+- **Decision:** Add `GetSnapshotTransferStatus` RPC probe + `StagingStore` (`xfer-*.part` + CRC32C `xfer-*.meta`) persisting accepted chunk offsets and enforcing chunk/total CRC32C validation, duplicate-byte equality checks, bounded disk quota, TTL eviction, and crash-tail truncation. Older senders without `transfer_id` still fall back to legacy streaming.
+- **Alternatives:** Always restarting from offset 0.
+- **Consequences:** Resumes seamlessly from the last durable offset after transient disconnects or follower restarts while keeping `Snapshot` files invisible until final CRC validation and atomic `Store.Save`.
+
+---
+
+## ADR-15: Dynamic RBAC TokenStore & Live Certificate Reloader (`internal/security`)
+
+- **Context:** Production clusters cannot restart to rotate bearer tokens, revoke compromised credentials, or renew short-lived mTLS certificates.
+- **Decision:** Implement `TokenStore` (`atomic.Pointer[tokenSnapshot]`) parsing YAML or legacy line tokens with `read`/`write`/`admin` roles, RFC3339 expiry, immediate `Revoke()`, `Watch()` polling, and on-demand `POST /admin/reload`, alongside `CertReloader` (`GetConfigForClient` + per-handshake `ClientCredentials` + near-expiry alerts) and per-client `RateLimiter` / `ConcurrencyLimiter` + structured audit logs.
+- **Alternatives:** Static startup file reads requiring full rolling cluster restarts.
+- **Consequences:** Zero-downtime secret & certificate rotation with fail-safe retention of active credentials if a reload file is transiently invalid, strict least-privilege RBAC across gRPC and HTTP admin endpoints, and full backward compatibility with legacy line token files.

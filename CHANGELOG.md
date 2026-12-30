@@ -43,3 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `kv.Store.CaptureImmutableSnapshot()` (`O(1)` lock-free `StorageSnapshot` + metadata capture, `205.5 ns/op` vs `3.69 ms/op` full encode at 5,000 keys) and offloaded periodic snapshot encoding & `raftNode.Snapshot` calls from `applyWorker` onto a bounded background goroutine (`periodicSnapRunning`) with clean `Stop()` cancellation and idempotency.
 - RaftKV 2.0 Phase 5 (`feat/raftkv-2.0`):
   - Added resumable chunked `InstallSnapshot` protocol (`GetSnapshotTransferStatus` handshake, `transfer_id`, `chunk_seq`, `chunk_crc32c`, `total_bytes`, `total_crc32c`) and persistent `snapshot.StagingStore` with crash recovery, duplicate/out-of-order/checksum guards, bounded staging quota cleanup, and `docs/SNAPSHOT_TRANSFER.md`.
+- RaftKV 2.0 Phase 6 (`feat/raftkv-2.0`):
+  - Added dynamic RBAC `TokenStore` (`read`, `write`, `admin`, RFC3339 expiry, immediate `Revoke()`, live file polling & `POST /admin/reload`), hot-reloading `CertReloader` with near-expiry warnings (`GET /admin/certs`), per-client token-bucket rate limiter & max-concurrency limiter, redacted security audit logs, HTTP admin bearer enforcement, and `docs/SECURITY.md`.
+- RaftKV 2.0 Phase 7 (`feat/raftkv-2.0`):
+  - Expanded Prometheus `Registry` (`raft_election_duration_seconds`, commit/applied lags, `raft_append_entries_failures_total`, snapshot transfer progress/resumes/failures, LSM Memtable/SSTable/disk/WAL/compaction/Bloom counters, security failure counters), `pkg/client.Stats()`, Prometheus `alerts.yml`, and updated `deploy/grafana/dashboard.json`.
+- RaftKV 2.0 Phase 8 (`feat/raftkv-2.0`):
+  - Added multi-key `MultiKeyModel` (`ScanPrefix` + `Txn`) Porcupine chaos test (`test/linearizability`), minority-partition / simultaneous-restart / duplicate-RPC tests (`internal/raft`), orphan SSTable & write-error tests (`internal/storage`), shutdown-under-load test (`internal/server`), and `FuzzDecodeCommand` + `FuzzDecodeScanToken` fuzz targets.
+- RaftKV 2.0 Phase 9 (`feat/raftkv-2.0`):
+  - Extended `cmd/raftkv-bench` with `--workload`, `--pattern`, `--scan-limit`, `--txn-keys`, and collected repeatable 3-run Memory vs LSM, 3-node vs 5-node, compaction-under-load, snapshot-under-load, and recovery benchmarks via `scripts/bench-v2.sh` (`docs/bench/`, `docs/BENCHMARKS.md`).
+- RaftKV 2.0 Phase 10 (`feat/raftkv-2.0`):
+  - Added Kubernetes StatefulSet, headless/client Services, PodDisruptionBudget, ConfigMap, Secrets template, and Kustomization (`deploy/k8s/`), Helm chart (`deploy/helm/raftkv/`), and `docs/OPERATIONS.md`.
+- RaftKV 2.0 Phase 11 (`feat/raftkv-2.0`):
+  - Added CLI subcommands (`verify-backup`, `storage-stats`, `snapshot-status`, `health`, `replication-status`, `diagnostics`), Go SDK examples (`pkg/client/example_test.go`), ADRs 10–15 (`docs/DESIGN_DECISIONS.md`), and updated `README.md`, `ARCHITECTURE.md`, `ROADMAP_2.0.md`, `RESUME_BULLETS.md`, `PROGRESS.md`, and `CHANGELOG.md`.

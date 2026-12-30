@@ -80,7 +80,7 @@ func TestCLISingleNodeRoundTrip(t *testing.T) {
 	runCLI := func(args ...string) (string, error) {
 		var out, errBuf bytes.Buffer
 		cmd := newRootCmd(&out, &errBuf)
-		full := append([]string{"--addrs", clientAddr, "--insecure-dev", "--json"}, args...)
+		full := append([]string{"--addrs", clientAddr, "--admin-addr", adminAddr, "--insecure-dev", "--json"}, args...)
 		cmd.SetArgs(full)
 		runErr := cmd.Execute()
 		return out.String(), runErr
@@ -142,6 +142,41 @@ func TestCLISingleNodeRoundTrip(t *testing.T) {
 
 	_, err = runCLI("members")
 	require.NoError(t, err)
+
+	// Phase 11 operational subcommands.
+	out, err = runCLI("health")
+	require.NoError(t, err)
+	var healthJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &healthJSON))
+	require.Equal(t, true, healthJSON["healthy"])
+
+	out, err = runCLI("storage-stats")
+	require.NoError(t, err)
+	var storJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &storJSON))
+	require.Contains(t, storJSON, "raftkv_kv_keys")
+
+	out, err = runCLI("snapshot-status")
+	require.NoError(t, err)
+	require.Contains(t, out, "commit_index")
+
+	out, err = runCLI("replication-status")
+	require.NoError(t, err)
+	require.Contains(t, out, "last_log_index")
+
+	out, err = runCLI("diagnostics")
+	require.NoError(t, err)
+	require.Contains(t, out, "metrics")
+
+	backupFile := filepath.Join(t.TempDir(), "cluster.snap")
+	_, err = runCLI("backup", "-o", backupFile)
+	require.NoError(t, err)
+
+	out, err = runCLI("verify-backup", "-f", backupFile)
+	require.NoError(t, err)
+	var vJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &vJSON))
+	require.Equal(t, true, vJSON["valid"])
 
 	out, err = runCLI("delete", "hello")
 	require.NoError(t, err)

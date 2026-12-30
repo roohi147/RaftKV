@@ -23,6 +23,7 @@ var version = "dev"
 
 type cliOpts struct {
 	addrs        []string
+	adminAddr    string
 	tlsCA        string
 	tlsCert      string
 	tlsKey       string
@@ -54,6 +55,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 
 	pf := root.PersistentFlags()
 	pf.StringSliceVar(&opts.addrs, "addrs", []string{"127.0.0.1:8001"}, "cluster client gRPC addresses")
+	pf.StringVar(&opts.adminAddr, "admin-addr", "127.0.0.1:9001", "target node HTTP admin/metrics address (host:port)")
 	pf.StringVar(&opts.tlsCA, "tls-ca", "", "path to TLS CA certificate")
 	pf.StringVar(&opts.tlsCert, "tls-cert", "", "path to client TLS certificate")
 	pf.StringVar(&opts.tlsKey, "tls-key", "", "path to client TLS private key")
@@ -77,6 +79,12 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		newRemoveNodeCmd(opts, stdout),
 		newTransferLeaderCmd(opts, stdout),
 		newBackupCmd(opts, stdout),
+		newVerifyBackupCmd(opts, stdout),
+		newStorageStatsCmd(opts, stdout),
+		newSnapshotStatusCmd(opts, stdout),
+		newHealthCmd(opts, stdout),
+		newReplicationStatusCmd(opts, stdout),
+		newDiagnosticsCmd(opts, stdout),
 	)
 	return root
 }

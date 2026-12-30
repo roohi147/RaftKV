@@ -1,6 +1,7 @@
 # RaftKV 2.0 Repository Audit & Architectural Roadmap
 
-**Baseline:** branch `fix/robustness` (`f34521e`), Go `1.27.5` (`linux/amd64`).
+**Baseline:** branched from `fix/robustness` (`f34521e`) -> implemented on `feat/raftkv-2.0`, Go `1.27.5` (`linux/amd64`).
+**Status:** All Phases 1–11 implemented and verified cleanly on `feat/raftkv-2.0`.
 
 ---
 
