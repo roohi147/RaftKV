@@ -23,7 +23,7 @@ const (
 	SessionTTL = time.Hour
 
 	snapshotBodyMagic = "KVSM"
-	snapshotBodyVer   = uint16(1)
+	snapshotBodyVer   = uint16(2)
 
 	sysAppliedKey    = "__raft/applied"
 	sysMembershipKey = "__raft/membership"
@@ -52,7 +52,44 @@ const (
 	CmdNoOp CommandType = 4
 	// CmdConfigChange carries a single-server membership transition.
 	CmdConfigChange CommandType = 5
+	// CmdTxn atomically checks conditions and applies multiple mutations.
+	CmdTxn CommandType = 6
 )
+
+// TxnCompareTarget identifies the predicate evaluated by a TxnCondition.
+type TxnCompareTarget uint8
+
+const (
+	// TxnCompareExists checks whether a key exists (or is absent).
+	TxnCompareExists TxnCompareTarget = 1
+	// TxnCompareValue checks whether a key exists with an exact expected byte value.
+	TxnCompareValue TxnCompareTarget = 2
+)
+
+// TxnCondition specifies a single precondition inside an atomic multi-key transaction.
+type TxnCondition struct {
+	Key            string
+	Target         TxnCompareTarget
+	ExpectedExists bool
+	ExpectedValue  []byte
+}
+
+// TxnOpType identifies a mutation inside an atomic transaction.
+type TxnOpType uint8
+
+const (
+	// TxnOpPut inserts or overwrites a key inside a transaction.
+	TxnOpPut TxnOpType = 1
+	// TxnOpDelete deletes a key inside a transaction.
+	TxnOpDelete TxnOpType = 2
+)
+
+// TxnOp describes a single Put or Delete mutation inside a transaction.
+type TxnOp struct {
+	Type  TxnOpType
+	Key   string
+	Value []byte
+}
 
 // ErrCode classifies deterministic state-machine execution errors.
 type ErrCode uint8
@@ -77,16 +114,21 @@ type Command struct {
 	ExpectedValue     []byte
 	ExpectedPresent   bool
 	ConfigData        []byte
+	TxnConditions     []TxnCondition
+	TxnOps            []TxnOp
 }
 
 // ApplyResult is the deterministic output of applying a Command.
 type ApplyResult struct {
-	ErrCode      ErrCode
-	Deleted      bool
-	CASMatched   bool
-	KeyExists    bool
-	CurrentValue []byte
-	Deduplicated bool
+	ErrCode       ErrCode
+	Deleted       bool
+	CASMatched    bool
+	KeyExists     bool
+	CurrentValue  []byte
+	Deduplicated  bool
+	TxnSucceeded  bool
+	TxnAppliedOps uint32
+	TxnFailedKey  string
 }
 
 // DedupEntry caches the last sequence number and result for a client session.
@@ -403,7 +445,13 @@ func (s *Store) ApplyAt(index, term uint64, cmd Command) (ApplyResult, error) {
 		return ApplyResult{ErrCode: ErrCodeOK}, nil
 	}
 
-	if cmd.Key == "" {
+	if cmd.Type != CmdTxn && cmd.Key == "" {
+		if err := commitMeta(nil, nil); err != nil {
+			return ApplyResult{}, err
+		}
+		return ApplyResult{ErrCode: ErrCodeInvalidArg}, nil
+	}
+	if cmd.Type == CmdTxn && !validTxnCommand(cmd) {
 		if err := commitMeta(nil, nil); err != nil {
 			return ApplyResult{}, err
 		}
@@ -476,6 +524,32 @@ func (s *Store) ApplyAt(index, term uint64, cmd Command) (ApplyResult, error) {
 				CASMatched:   false,
 				KeyExists:    exists,
 				CurrentValue: cloneBytes(cur),
+			}
+		}
+	case CmdTxn:
+		failedKey, condOK, gerr := s.evaluateTxnConditionsLocked(cmd.TxnConditions)
+		if gerr != nil {
+			return ApplyResult{}, gerr
+		}
+		if !condOK {
+			res = ApplyResult{
+				ErrCode:      ErrCodeOK,
+				TxnSucceeded: false,
+				TxnFailedKey: failedKey,
+			}
+		} else {
+			for _, op := range cmd.TxnOps {
+				switch op.Type {
+				case TxnOpPut:
+					ops = append(ops, storage.WriteOp{Key: op.Key, Value: cloneBytes(op.Value)})
+				case TxnOpDelete:
+					ops = append(ops, storage.WriteOp{Key: op.Key, Delete: true})
+				}
+			}
+			res = ApplyResult{
+				ErrCode:       ErrCodeOK,
+				TxnSucceeded:  true,
+				TxnAppliedOps: uint32(len(cmd.TxnOps)), //nolint:gosec // bounded by server txn limit
 			}
 		}
 	default:
@@ -603,6 +677,9 @@ func (s *Store) Snapshot() (snapBytes []byte, retErr error) {
 		buf.WriteByte(boolByte(entry.LastResult.CASMatched))
 		buf.WriteByte(boolByte(entry.LastResult.KeyExists))
 		writeBytes(&buf, entry.LastResult.CurrentValue)
+		buf.WriteByte(boolByte(entry.LastResult.TxnSucceeded))
+		writeU32(&buf, entry.LastResult.TxnAppliedOps)
+		writeBytes(&buf, []byte(entry.LastResult.TxnFailedKey))
 	}
 
 	// 3. Deterministic cluster membership.
@@ -632,7 +709,7 @@ func (s *Store) RestoreAt(index, term uint64, raw []byte) error {
 		return fmt.Errorf("%w: bad magic", ErrCorruptState)
 	}
 	ver, err := r.readU16()
-	if err != nil || ver != snapshotBodyVer {
+	if err != nil || (ver != 1 && ver != snapshotBodyVer) {
 		return fmt.Errorf("%w: unsupported version %d", ErrCorruptState, ver)
 	}
 
@@ -681,16 +758,40 @@ func (s *Store) RestoreAt(index, term uint64, raw []byte) error {
 		if verr != nil {
 			return fmt.Errorf("%w: read current value: %w", ErrCorruptState, verr)
 		}
+		var (
+			txnSucc   bool
+			txnOps    uint32
+			failedKey string
+		)
+		if ver >= 2 {
+			tb, terr := r.readN(1)
+			if terr != nil {
+				return fmt.Errorf("%w: read txn succeeded: %w", ErrCorruptState, terr)
+			}
+			txnSucc = tb[0] == 1
+			txnOps, terr = r.readU32()
+			if terr != nil {
+				return fmt.Errorf("%w: read txn applied ops: %w", ErrCorruptState, terr)
+			}
+			fk, fErr := r.readLenBytes()
+			if fErr != nil {
+				return fmt.Errorf("%w: read txn failed key: %w", ErrCorruptState, fErr)
+			}
+			failedKey = string(fk)
+		}
 		cid := string(cb)
 		entry := DedupEntry{
 			LastSeq:            seq,
 			LastActiveUnixNano: int64(ts), //nolint:gosec // restoring signed int64 bits
 			LastResult: ApplyResult{
-				ErrCode:      ErrCode(flags[0]),
-				Deleted:      flags[1] == 1,
-				CASMatched:   flags[2] == 1,
-				KeyExists:    flags[3] == 1,
-				CurrentValue: curVal,
+				ErrCode:       ErrCode(flags[0]),
+				Deleted:       flags[1] == 1,
+				CASMatched:    flags[2] == 1,
+				KeyExists:     flags[3] == 1,
+				CurrentValue:  curVal,
+				TxnSucceeded:  txnSucc,
+				TxnAppliedOps: txnOps,
+				TxnFailedKey:  failedKey,
 			},
 		}
 		node := &dedupNode{
@@ -765,8 +866,25 @@ func (s *Store) RestoreAt(index, term uint64, raw []byte) error {
 
 // EncodeCommand serializes a Command as a protobuf raftkv.v1.Command (§5.5).
 func EncodeCommand(cmd Command) ([]byte, error) {
-	if cmd.Type < CmdPut || cmd.Type > CmdConfigChange {
+	if cmd.Type < CmdPut || cmd.Type > CmdTxn {
 		return nil, fmt.Errorf("%w: unknown command type %d", ErrInvalidCommand, cmd.Type)
+	}
+	pbConds := make([]*raftkvv1.TxnCondition, len(cmd.TxnConditions))
+	for i, c := range cmd.TxnConditions {
+		pbConds[i] = &raftkvv1.TxnCondition{
+			Key:            c.Key,
+			Target:         raftkvv1.TxnCompareTarget(c.Target),
+			ExpectedExists: c.ExpectedExists,
+			ExpectedValue:  c.ExpectedValue,
+		}
+	}
+	pbOps := make([]*raftkvv1.TxnOp, len(cmd.TxnOps))
+	for i, op := range cmd.TxnOps {
+		pbOps[i] = &raftkvv1.TxnOp{
+			Type:  raftkvv1.TxnOpType(op.Type),
+			Key:   op.Key,
+			Value: op.Value,
+		}
 	}
 	pb := &raftkvv1.Command{
 		Type:              raftkvv1.CommandType(cmd.Type),
@@ -778,6 +896,8 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 		ExpectedValue:     cmd.ExpectedValue,
 		ExpectedPresent:   cmd.ExpectedPresent,
 		ConfigData:        cmd.ConfigData,
+		TxnConditions:     pbConds,
+		TxnOps:            pbOps,
 	}
 	return proto.Marshal(pb)
 }
@@ -792,10 +912,43 @@ func DecodeCommand(raw []byte) (Command, error) {
 		return Command{}, fmt.Errorf("%w: protobuf unmarshal: %w", ErrInvalidCommand, err)
 	}
 	rawType := pb.GetType()
-	if rawType < raftkvv1.CommandType_COMMAND_TYPE_PUT || rawType > raftkvv1.CommandType_COMMAND_TYPE_CONFIG_CHANGE {
+	if rawType < raftkvv1.CommandType_COMMAND_TYPE_PUT || rawType > raftkvv1.CommandType_COMMAND_TYPE_TXN {
 		return Command{}, fmt.Errorf("%w: unknown command type %d", ErrInvalidCommand, rawType)
 	}
-	cmdType := CommandType(rawType) //nolint:gosec // range checked [1..5] above
+	cmdType := CommandType(rawType) //nolint:gosec // range checked [1..6] above
+
+	var conds []TxnCondition
+	if len(pb.GetTxnConditions()) > 0 {
+		conds = make([]TxnCondition, len(pb.GetTxnConditions()))
+		for i, c := range pb.GetTxnConditions() {
+			t := c.GetTarget()
+			if t != raftkvv1.TxnCompareTarget_TXN_COMPARE_TARGET_EXISTS && t != raftkvv1.TxnCompareTarget_TXN_COMPARE_TARGET_VALUE {
+				return Command{}, fmt.Errorf("%w: invalid txn compare target %d", ErrInvalidCommand, t)
+			}
+			conds[i] = TxnCondition{
+				Key:            c.GetKey(),
+				Target:         TxnCompareTarget(t), //nolint:gosec // checked above
+				ExpectedExists: c.GetExpectedExists(),
+				ExpectedValue:  cloneBytes(c.GetExpectedValue()),
+			}
+		}
+	}
+	var ops []TxnOp
+	if len(pb.GetTxnOps()) > 0 {
+		ops = make([]TxnOp, len(pb.GetTxnOps()))
+		for i, op := range pb.GetTxnOps() {
+			ot := op.GetType()
+			if ot != raftkvv1.TxnOpType_TXN_OP_TYPE_PUT && ot != raftkvv1.TxnOpType_TXN_OP_TYPE_DELETE {
+				return Command{}, fmt.Errorf("%w: invalid txn op type %d", ErrInvalidCommand, ot)
+			}
+			ops[i] = TxnOp{
+				Type:  TxnOpType(ot), //nolint:gosec // checked above
+				Key:   op.GetKey(),
+				Value: cloneBytes(op.GetValue()),
+			}
+		}
+	}
+
 	return Command{
 		Type:              cmdType,
 		ClientID:          pb.GetClientId(),
@@ -806,7 +959,54 @@ func DecodeCommand(raw []byte) (Command, error) {
 		ExpectedValue:     cloneBytes(pb.GetExpectedValue()),
 		ExpectedPresent:   pb.GetExpectedPresent(),
 		ConfigData:        cloneBytes(pb.GetConfigData()),
+		TxnConditions:     conds,
+		TxnOps:            ops,
 	}, nil
+}
+
+// DecodeCommandForFuzz exposes command protobuf decoding for fuzz testing.
+func DecodeCommandForFuzz(raw []byte) error {
+	_, err := DecodeCommand(raw)
+	return err
+}
+
+func validTxnCommand(cmd Command) bool {
+	if len(cmd.TxnConditions) == 0 && len(cmd.TxnOps) == 0 {
+		return false
+	}
+	for _, c := range cmd.TxnConditions {
+		if c.Key == "" || (c.Target != TxnCompareExists && c.Target != TxnCompareValue) {
+			return false
+		}
+	}
+	for _, op := range cmd.TxnOps {
+		if op.Key == "" || (op.Type != TxnOpPut && op.Type != TxnOpDelete) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) evaluateTxnConditionsLocked(conds []TxnCondition) (string, bool, error) {
+	for _, c := range conds {
+		cur, exists, err := s.eng.Get(c.Key)
+		if err != nil {
+			return "", false, err
+		}
+		switch c.Target {
+		case TxnCompareExists:
+			if exists != c.ExpectedExists {
+				return c.Key, false, nil
+			}
+		case TxnCompareValue:
+			if !exists || !bytes.Equal(cur, c.ExpectedValue) {
+				return c.Key, false, nil
+			}
+		default:
+			return c.Key, false, nil
+		}
+	}
+	return "", true, nil
 }
 
 func cloneBytes(b []byte) []byte {
@@ -933,6 +1133,9 @@ func encodeDedupEntry(entry DedupEntry) []byte {
 	buf.WriteByte(boolByte(entry.LastResult.CASMatched))
 	buf.WriteByte(boolByte(entry.LastResult.KeyExists))
 	writeBytes(&buf, entry.LastResult.CurrentValue)
+	buf.WriteByte(boolByte(entry.LastResult.TxnSucceeded))
+	writeU32(&buf, entry.LastResult.TxnAppliedOps)
+	writeBytes(&buf, []byte(entry.LastResult.TxnFailedKey))
 	return buf.Bytes()
 }
 
@@ -954,6 +1157,27 @@ func decodeDedupEntry(raw []byte) (DedupEntry, error) {
 	if err != nil {
 		return DedupEntry{}, fmt.Errorf("%w: decode dedup val: %w", ErrCorruptState, err)
 	}
+	var (
+		txnSucc   bool
+		txnOps    uint32
+		failedKey string
+	)
+	if r.remaining() > 0 {
+		tb, terr := r.readN(1)
+		if terr != nil {
+			return DedupEntry{}, fmt.Errorf("%w: decode dedup txn ok: %w", ErrCorruptState, terr)
+		}
+		txnSucc = tb[0] == 1
+		txnOps, terr = r.readU32()
+		if terr != nil {
+			return DedupEntry{}, fmt.Errorf("%w: decode dedup txn ops: %w", ErrCorruptState, terr)
+		}
+		fk, fErr := r.readLenBytes()
+		if fErr != nil {
+			return DedupEntry{}, fmt.Errorf("%w: decode dedup txn key: %w", ErrCorruptState, fErr)
+		}
+		failedKey = string(fk)
+	}
 	if r.remaining() != 0 {
 		return DedupEntry{}, fmt.Errorf("%w: decode dedup trailing bytes", ErrCorruptState)
 	}
@@ -961,11 +1185,14 @@ func decodeDedupEntry(raw []byte) (DedupEntry, error) {
 		LastSeq:            seq,
 		LastActiveUnixNano: int64(ts), //nolint:gosec // restoring signed int64 bits
 		LastResult: ApplyResult{
-			ErrCode:      ErrCode(flags[0]),
-			Deleted:      flags[1] == 1,
-			CASMatched:   flags[2] == 1,
-			KeyExists:    flags[3] == 1,
-			CurrentValue: curVal,
+			ErrCode:       ErrCode(flags[0]),
+			Deleted:       flags[1] == 1,
+			CASMatched:    flags[2] == 1,
+			KeyExists:     flags[3] == 1,
+			CurrentValue:  curVal,
+			TxnSucceeded:  txnSucc,
+			TxnAppliedOps: txnOps,
+			TxnFailedKey:  failedKey,
 		},
 	}, nil
 }

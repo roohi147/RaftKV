@@ -38,6 +38,32 @@ enum CommandType {
   COMMAND_TYPE_CAS = 3;
   COMMAND_TYPE_NO_OP = 4;
   COMMAND_TYPE_CONFIG_CHANGE = 5;
+  COMMAND_TYPE_TXN = 6;
+}
+
+enum TxnCompareTarget {
+  TXN_COMPARE_TARGET_UNSPECIFIED = 0;
+  TXN_COMPARE_TARGET_EXISTS = 1;
+  TXN_COMPARE_TARGET_VALUE = 2;
+}
+
+message TxnCondition {
+  string key = 1;
+  TxnCompareTarget target = 2;
+  bool expected_exists = 3;
+  bytes expected_value = 4;
+}
+
+enum TxnOpType {
+  TXN_OP_TYPE_UNSPECIFIED = 0;
+  TXN_OP_TYPE_PUT = 1;
+  TXN_OP_TYPE_DELETE = 2;
+}
+
+message TxnOp {
+  TxnOpType type = 1;
+  string key = 2;
+  bytes value = 3;
 }
 
 message Command {
@@ -50,6 +76,8 @@ message Command {
   bytes expected_value = 7;
   bool expected_present = 8;
   bytes config_data = 9;
+  repeated TxnCondition txn_conditions = 10;
+  repeated TxnOp txn_ops = 11;
 }
 
 message RequestVoteRequest {

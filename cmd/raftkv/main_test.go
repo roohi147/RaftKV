@@ -127,6 +127,16 @@ func TestCLISingleNodeRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &scanPage2))
 	require.Equal(t, false, scanPage2["has_more"])
 
+	out, err = runCLI("txn", "--if", "scan/a=1", "--if-absent", "txn/c", "--put", "scan/a=10", "--put", "txn/c=30", "--delete", "scan/b")
+	require.NoError(t, err)
+	var txnJSON map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &txnJSON))
+	require.Equal(t, true, txnJSON["succeeded"])
+	require.InDelta(t, 3.0, txnJSON["applied_ops"], 0.001)
+
+	_, err = runCLI("txn", "--if", "scan/a=wrong", "--put", "txn/c=999")
+	require.Error(t, err)
+
 	_, err = runCLI("status")
 	require.NoError(t, err)
 

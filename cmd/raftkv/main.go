@@ -70,6 +70,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		newCASCmd(opts, stdout),
 		newScanCmd(opts, stdout),
 		newScanPrefixCmd(opts, stdout),
+		newTxnCmd(opts, stdout),
 		newStatusCmd(opts, stdout),
 		newMembersCmd(opts, stdout),
 		newAddNodeCmd(opts, stdout),
@@ -339,6 +340,72 @@ func printScanResult(out io.Writer, asJSON bool, res client.ScanResult) error {
 	}
 	_, err := fmt.Fprint(out, sb.String())
 	return err
+}
+
+func newTxnCmd(opts *cliOpts, out io.Writer) *cobra.Command {
+	var (
+		ifValues []string
+		ifExists []string
+		ifAbsent []string
+		puts     []string
+		deletes  []string
+	)
+	cmd := &cobra.Command{
+		Use:   "txn",
+		Short: "Execute an atomic multi-key compare-and-mutate transaction",
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return opts.withClient(func(ctx context.Context, c *client.Client) error {
+				txn := c.BeginTxn()
+				for _, kvStr := range ifValues {
+					k, v, ok := strings.Cut(kvStr, "=")
+					if !ok || k == "" {
+						return fmt.Errorf("invalid --if expression %q (expected key=value)", kvStr)
+					}
+					txn.IfValue(k, []byte(v))
+				}
+				for _, k := range ifExists {
+					txn.IfExists(k)
+				}
+				for _, k := range ifAbsent {
+					txn.IfAbsent(k)
+				}
+				for _, kvStr := range puts {
+					k, v, ok := strings.Cut(kvStr, "=")
+					if !ok || k == "" {
+						return fmt.Errorf("invalid --put expression %q (expected key=value)", kvStr)
+					}
+					txn.Put(k, []byte(v))
+				}
+				for _, k := range deletes {
+					txn.Delete(k)
+				}
+
+				res, err := txn.Commit(ctx)
+				if err != nil {
+					return err
+				}
+				if err := writeResult(out, opts.jsonOutput, map[string]any{
+					"succeeded":    res.Succeeded,
+					"applied_ops":  res.AppliedOps,
+					"deduplicated": res.Deduplicated,
+					"failed_key":   res.FailedKey,
+				}, "SUCCEEDED=%t APPLIED_OPS=%d FAILED_KEY=%q\n", res.Succeeded, res.AppliedOps, res.FailedKey); err != nil {
+					return err
+				}
+				if !res.Succeeded {
+					return fmt.Errorf("transaction condition failed on key %q", res.FailedKey)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringArrayVar(&ifValues, "if", nil, "require key=value before committing (repeatable)")
+	cmd.Flags().StringArrayVar(&ifExists, "if-exists", nil, "require key exists before committing (repeatable)")
+	cmd.Flags().StringArrayVar(&ifAbsent, "if-absent", nil, "require key does not exist before committing (repeatable)")
+	cmd.Flags().StringArrayVar(&puts, "put", nil, "put key=value inside transaction (repeatable)")
+	cmd.Flags().StringArrayVar(&deletes, "delete", nil, "delete key inside transaction (repeatable)")
+	return cmd
 }
 
 func newStatusCmd(opts *cliOpts, out io.Writer) *cobra.Command {

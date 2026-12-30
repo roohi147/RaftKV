@@ -18,6 +18,8 @@ const (
 	maxScanLimit         = 10000
 	defaultScanMaxBytes  = 4 * 1024 * 1024
 	scanResponseHeadroom = 64 * 1024
+	maxTxnConditions     = 64
+	maxTxnOps            = 64
 )
 
 type kvServiceServer struct {
@@ -212,6 +214,99 @@ func (s *kvServiceServer) ScanPrefix(ctx context.Context, req *raftkvv1.ScanPref
 		NextCursor: nextCursor,
 		HasMore:    hasMore,
 		ReadIndex:  readIdx,
+	}, nil
+}
+
+func (s *kvServiceServer) Txn(ctx context.Context, req *raftkvv1.TxnRequest) (*raftkvv1.TxnResponse, error) {
+	if len(req.GetConditions()) == 0 && len(req.GetOps()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "transaction must contain at least one condition or operation")
+	}
+	if len(req.GetConditions()) > maxTxnConditions {
+		return nil, status.Errorf(codes.InvalidArgument, "txn conditions exceed maximum %d", maxTxnConditions)
+	}
+	if len(req.GetOps()) > maxTxnOps {
+		return nil, status.Errorf(codes.InvalidArgument, "txn operations exceed maximum %d", maxTxnOps)
+	}
+
+	maxPayloadBytes := min(s.rt.cfg.ClientGRPCMaxMessageBytes(), s.rt.cfg.PeerGRPCMaxMessageBytes()) - scanResponseHeadroom
+	totalBytes := len(req.GetClientId())
+	conds := make([]kv.TxnCondition, len(req.GetConditions()))
+	for i, c := range req.GetConditions() {
+		if err := s.validateKey(c.GetKey()); err != nil {
+			return nil, err
+		}
+		if err := s.validateValue(c.GetExpectedValue()); err != nil {
+			return nil, err
+		}
+		var target kv.TxnCompareTarget
+		switch c.GetTarget() {
+		case raftkvv1.TxnCompareTarget_TXN_COMPARE_TARGET_EXISTS:
+			target = kv.TxnCompareExists
+		case raftkvv1.TxnCompareTarget_TXN_COMPARE_TARGET_VALUE:
+			target = kv.TxnCompareValue
+		default:
+			return nil, status.Errorf(codes.InvalidArgument, "unsupported txn condition target %d", c.GetTarget())
+		}
+		totalBytes += len(c.GetKey()) + len(c.GetExpectedValue()) + 16
+		conds[i] = kv.TxnCondition{
+			Key:            c.GetKey(),
+			Target:         target,
+			ExpectedExists: c.GetExpectedExists(),
+			ExpectedValue:  c.GetExpectedValue(),
+		}
+	}
+
+	ops := make([]kv.TxnOp, len(req.GetOps()))
+	for i, op := range req.GetOps() {
+		if err := s.validateKey(op.GetKey()); err != nil {
+			return nil, err
+		}
+		if op.GetType() == raftkvv1.TxnOpType_TXN_OP_TYPE_PUT {
+			if err := s.validateValue(op.GetValue()); err != nil {
+				return nil, err
+			}
+		}
+		var opType kv.TxnOpType
+		switch op.GetType() {
+		case raftkvv1.TxnOpType_TXN_OP_TYPE_PUT:
+			opType = kv.TxnOpPut
+		case raftkvv1.TxnOpType_TXN_OP_TYPE_DELETE:
+			opType = kv.TxnOpDelete
+		default:
+			return nil, status.Errorf(codes.InvalidArgument, "unsupported txn op type %d", op.GetType())
+		}
+		totalBytes += len(op.GetKey()) + len(op.GetValue()) + 16
+		ops[i] = kv.TxnOp{
+			Type:  opType,
+			Key:   op.GetKey(),
+			Value: op.GetValue(),
+		}
+	}
+	if totalBytes > maxPayloadBytes {
+		return nil, status.Errorf(codes.InvalidArgument, "transaction payload %d bytes exceeds max %d", totalBytes, maxPayloadBytes)
+	}
+
+	opCtx, cancel := s.withRequestDeadline(ctx)
+	defer cancel()
+
+	res, err := s.rt.proposeAndApply(opCtx, kv.Command{
+		Type:          kv.CmdTxn,
+		ClientID:      req.GetClientId(),
+		Seq:           req.GetSeq(),
+		TxnConditions: conds,
+		TxnOps:        ops,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if mapErr := mapApplyErrCode(res.ErrCode); mapErr != nil {
+		return nil, mapErr
+	}
+	return &raftkvv1.TxnResponse{
+		Succeeded:    res.TxnSucceeded,
+		AppliedOps:   uint64(res.TxnAppliedOps),
+		Deduplicated: res.Deduplicated,
+		FailedKey:    res.TxnFailedKey,
 	}, nil
 }
 

@@ -36,6 +36,9 @@ const (
 // ErrNoSeeds indicates no cluster seed addresses were provided.
 var ErrNoSeeds = errors.New("client: at least one seed address is required")
 
+// ErrTxnAborted indicates a client-side transaction was aborted before commit.
+var ErrTxnAborted = errors.New("client: transaction aborted")
+
 // Options configures a RaftKV Client.
 type Options struct {
 	Addrs           []string
@@ -82,6 +85,132 @@ type ScanResult struct {
 	NextCursor string
 	HasMore    bool
 	ReadIndex  uint64
+}
+
+// TxnResult holds the deterministic outcome of an atomic multi-key transaction.
+type TxnResult struct {
+	Succeeded    bool
+	AppliedOps   uint64
+	Deduplicated bool
+	FailedKey    string
+}
+
+// Txn buffers preconditions and multi-key mutations locally before submitting
+// them as one atomic linearizable Raft transaction on Commit.
+type Txn struct {
+	client     *Client
+	conditions []*raftkvv1.TxnCondition
+	ops        []*raftkvv1.TxnOp
+	aborted    bool
+	committed  bool
+}
+
+// BeginTxn starts a new buffered multi-key atomic transaction bound to c.
+func (c *Client) BeginTxn() *Txn {
+	return &Txn{client: c}
+}
+
+// IfExists requires key to exist before mutations execute.
+func (t *Txn) IfExists(key string) *Txn {
+	t.conditions = append(t.conditions, &raftkvv1.TxnCondition{
+		Key:            key,
+		Target:         raftkvv1.TxnCompareTarget_TXN_COMPARE_TARGET_EXISTS,
+		ExpectedExists: true,
+	})
+	return t
+}
+
+// IfAbsent requires key to not exist before mutations execute.
+func (t *Txn) IfAbsent(key string) *Txn {
+	t.conditions = append(t.conditions, &raftkvv1.TxnCondition{
+		Key:            key,
+		Target:         raftkvv1.TxnCompareTarget_TXN_COMPARE_TARGET_EXISTS,
+		ExpectedExists: false,
+	})
+	return t
+}
+
+// IfValue requires key to exist with exact byte value expected.
+func (t *Txn) IfValue(key string, expected []byte) *Txn {
+	cp := make([]byte, len(expected))
+	copy(cp, expected)
+	t.conditions = append(t.conditions, &raftkvv1.TxnCondition{
+		Key:           key,
+		Target:        raftkvv1.TxnCompareTarget_TXN_COMPARE_TARGET_VALUE,
+		ExpectedValue: cp,
+	})
+	return t
+}
+
+// Put stages a key write inside the transaction.
+func (t *Txn) Put(key string, value []byte) *Txn {
+	cp := make([]byte, len(value))
+	copy(cp, value)
+	t.ops = append(t.ops, &raftkvv1.TxnOp{
+		Type:  raftkvv1.TxnOpType_TXN_OP_TYPE_PUT,
+		Key:   key,
+		Value: cp,
+	})
+	return t
+}
+
+// Delete stages a key deletion inside the transaction.
+func (t *Txn) Delete(key string) *Txn {
+	t.ops = append(t.ops, &raftkvv1.TxnOp{
+		Type: raftkvv1.TxnOpType_TXN_OP_TYPE_DELETE,
+		Key:  key,
+	})
+	return t
+}
+
+// Abort discards staged operations without contacting the cluster.
+func (t *Txn) Abort() {
+	t.aborted = true
+	t.conditions = nil
+	t.ops = nil
+}
+
+// Commit submits all staged conditions and mutations as one atomic Raft entry
+// with full-jitter retries reusing (client_id, seq).
+func (t *Txn) Commit(ctx context.Context) (TxnResult, error) {
+	if t.aborted {
+		return TxnResult{}, ErrTxnAborted
+	}
+	if t.committed {
+		return TxnResult{}, errors.New("client: transaction already committed")
+	}
+	t.committed = true
+	return t.client.CommitTxn(ctx, t.conditions, t.ops)
+}
+
+// CommitTxn executes a slice of protobuf TxnConditions and TxnOps atomically.
+func (c *Client) CommitTxn(ctx context.Context, conditions []*raftkvv1.TxnCondition, ops []*raftkvv1.TxnOp) (TxnResult, error) {
+	if err := c.acquireWriteSlot(ctx); err != nil {
+		return TxnResult{}, err
+	}
+	defer c.releaseWriteSlot()
+
+	seq := c.seq.Add(1)
+	var out TxnResult
+	err := c.withRetry(ctx, func(callCtx context.Context, kvClient raftkvv1.KVServiceClient) error {
+		resp, callErr := kvClient.Txn(callCtx, &raftkvv1.TxnRequest{
+			Conditions: conditions,
+			Ops:        ops,
+			ClientId:   c.clientID,
+			Seq:        seq,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		out = TxnResult{
+			Succeeded:    resp.GetSucceeded(),
+			AppliedOps:   resp.GetAppliedOps(),
+			Deduplicated: resp.GetDeduplicated(),
+			FailedKey:    resp.GetFailedKey(),
+		}
+		return nil
+	})
+	return out, err
 }
 
 // Client is a thread-safe RaftKV client with leader caching, redirect

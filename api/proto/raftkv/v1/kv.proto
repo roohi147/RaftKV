@@ -4,6 +4,8 @@ package raftkv.v1;
 
 option go_package = "github.com/roohi147/raftkv/gen/raftkv/v1;raftkvv1";
 
+import "raftkv/v1/raft.proto";
+
 message LeaderHint {
   string leader_id = 1;
   string leader_client_addr = 2;
@@ -94,6 +96,20 @@ message ScanPrefixResponse {
   uint64 read_index = 4;
 }
 
+message TxnRequest {
+  repeated TxnCondition conditions = 1;
+  repeated TxnOp ops = 2;
+  string client_id = 3;
+  uint64 seq = 4;
+}
+
+message TxnResponse {
+  bool succeeded = 1;
+  uint64 applied_ops = 2;
+  bool deduplicated = 3;
+  string failed_key = 4;
+}
+
 service KVService {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);
@@ -101,4 +117,5 @@ service KVService {
   rpc CompareAndSwap(CompareAndSwapRequest) returns (CompareAndSwapResponse);
   rpc Scan(ScanRequest) returns (ScanResponse);
   rpc ScanPrefix(ScanPrefixRequest) returns (ScanPrefixResponse);
+  rpc Txn(TxnRequest) returns (TxnResponse);
 }

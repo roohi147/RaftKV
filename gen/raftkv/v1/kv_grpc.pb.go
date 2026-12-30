@@ -25,6 +25,7 @@ const (
 	KVService_CompareAndSwap_FullMethodName = "/raftkv.v1.KVService/CompareAndSwap"
 	KVService_Scan_FullMethodName           = "/raftkv.v1.KVService/Scan"
 	KVService_ScanPrefix_FullMethodName     = "/raftkv.v1.KVService/ScanPrefix"
+	KVService_Txn_FullMethodName            = "/raftkv.v1.KVService/Txn"
 )
 
 // KVServiceClient is the client API for KVService service.
@@ -37,6 +38,7 @@ type KVServiceClient interface {
 	CompareAndSwap(ctx context.Context, in *CompareAndSwapRequest, opts ...grpc.CallOption) (*CompareAndSwapResponse, error)
 	Scan(ctx context.Context, in *ScanRequest, opts ...grpc.CallOption) (*ScanResponse, error)
 	ScanPrefix(ctx context.Context, in *ScanPrefixRequest, opts ...grpc.CallOption) (*ScanPrefixResponse, error)
+	Txn(ctx context.Context, in *TxnRequest, opts ...grpc.CallOption) (*TxnResponse, error)
 }
 
 type kVServiceClient struct {
@@ -107,6 +109,16 @@ func (c *kVServiceClient) ScanPrefix(ctx context.Context, in *ScanPrefixRequest,
 	return out, nil
 }
 
+func (c *kVServiceClient) Txn(ctx context.Context, in *TxnRequest, opts ...grpc.CallOption) (*TxnResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TxnResponse)
+	err := c.cc.Invoke(ctx, KVService_Txn_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // KVServiceServer is the server API for KVService service.
 // All implementations must embed UnimplementedKVServiceServer
 // for forward compatibility.
@@ -117,6 +129,7 @@ type KVServiceServer interface {
 	CompareAndSwap(context.Context, *CompareAndSwapRequest) (*CompareAndSwapResponse, error)
 	Scan(context.Context, *ScanRequest) (*ScanResponse, error)
 	ScanPrefix(context.Context, *ScanPrefixRequest) (*ScanPrefixResponse, error)
+	Txn(context.Context, *TxnRequest) (*TxnResponse, error)
 	mustEmbedUnimplementedKVServiceServer()
 }
 
@@ -144,6 +157,9 @@ func (UnimplementedKVServiceServer) Scan(context.Context, *ScanRequest) (*ScanRe
 }
 func (UnimplementedKVServiceServer) ScanPrefix(context.Context, *ScanPrefixRequest) (*ScanPrefixResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ScanPrefix not implemented")
+}
+func (UnimplementedKVServiceServer) Txn(context.Context, *TxnRequest) (*TxnResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Txn not implemented")
 }
 func (UnimplementedKVServiceServer) mustEmbedUnimplementedKVServiceServer() {}
 func (UnimplementedKVServiceServer) testEmbeddedByValue()                   {}
@@ -274,6 +290,24 @@ func _KVService_ScanPrefix_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _KVService_Txn_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TxnRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(KVServiceServer).Txn(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: KVService_Txn_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(KVServiceServer).Txn(ctx, req.(*TxnRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // KVService_ServiceDesc is the grpc.ServiceDesc for KVService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -304,6 +338,10 @@ var KVService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ScanPrefix",
 			Handler:    _KVService_ScanPrefix_Handler,
+		},
+		{
+			MethodName: "Txn",
+			Handler:    _KVService_Txn_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

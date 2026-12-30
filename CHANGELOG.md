@@ -37,3 +37,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - RaftKV 2.0 Phase 2 (`feat/raftkv-2.0`):
   - Extended `kv.proto` + `buf` codegen with `Scan` and `ScanPrefix` RPCs supporting inclusive/exclusive `[start_key, end_key)` bounds, reverse order, bounded `limit` / `max_bytes` streaming, linearizable `ReadIndex`, CRC32C-authenticated cursor tokens (`internal/server/scan_token.go`), and optional pinned point-in-time `consistent_snapshot` sessions (`NodeRuntime`).
   - Added `Scan`, `ScanPrefix`, and `ScanAll` in `pkg/client` and `raftkv scan` / `raftkv scan-prefix` CLI commands.
+- RaftKV 2.0 Phase 3 (`feat/raftkv-2.0`):
+  - Added single-entry replicated atomic multi-key transactions (`COMMAND_TYPE_TXN`, `KVService.Txn`) with `EXISTS` / `VALUE` preconditions, atomic multi-key `Put`/`Delete` execution via `storage.Engine.ApplyBatch`, `KVSM` v2 snapshot dedup continuity, `client.BeginTxn()`/`CommitTxn`/`Abort`, `raftkv txn` CLI, and `docs/TRANSACTIONS.md`.

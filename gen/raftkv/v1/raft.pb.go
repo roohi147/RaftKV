@@ -131,6 +131,7 @@ const (
 	CommandType_COMMAND_TYPE_CAS           CommandType = 3
 	CommandType_COMMAND_TYPE_NO_OP         CommandType = 4
 	CommandType_COMMAND_TYPE_CONFIG_CHANGE CommandType = 5
+	CommandType_COMMAND_TYPE_TXN           CommandType = 6
 )
 
 // Enum value maps for CommandType.
@@ -142,6 +143,7 @@ var (
 		3: "COMMAND_TYPE_CAS",
 		4: "COMMAND_TYPE_NO_OP",
 		5: "COMMAND_TYPE_CONFIG_CHANGE",
+		6: "COMMAND_TYPE_TXN",
 	}
 	CommandType_value = map[string]int32{
 		"COMMAND_TYPE_UNSPECIFIED":   0,
@@ -150,6 +152,7 @@ var (
 		"COMMAND_TYPE_CAS":           3,
 		"COMMAND_TYPE_NO_OP":         4,
 		"COMMAND_TYPE_CONFIG_CHANGE": 5,
+		"COMMAND_TYPE_TXN":           6,
 	}
 )
 
@@ -178,6 +181,104 @@ func (x CommandType) Number() protoreflect.EnumNumber {
 // Deprecated: Use CommandType.Descriptor instead.
 func (CommandType) EnumDescriptor() ([]byte, []int) {
 	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{2}
+}
+
+type TxnCompareTarget int32
+
+const (
+	TxnCompareTarget_TXN_COMPARE_TARGET_UNSPECIFIED TxnCompareTarget = 0
+	TxnCompareTarget_TXN_COMPARE_TARGET_EXISTS      TxnCompareTarget = 1
+	TxnCompareTarget_TXN_COMPARE_TARGET_VALUE       TxnCompareTarget = 2
+)
+
+// Enum value maps for TxnCompareTarget.
+var (
+	TxnCompareTarget_name = map[int32]string{
+		0: "TXN_COMPARE_TARGET_UNSPECIFIED",
+		1: "TXN_COMPARE_TARGET_EXISTS",
+		2: "TXN_COMPARE_TARGET_VALUE",
+	}
+	TxnCompareTarget_value = map[string]int32{
+		"TXN_COMPARE_TARGET_UNSPECIFIED": 0,
+		"TXN_COMPARE_TARGET_EXISTS":      1,
+		"TXN_COMPARE_TARGET_VALUE":       2,
+	}
+)
+
+func (x TxnCompareTarget) Enum() *TxnCompareTarget {
+	p := new(TxnCompareTarget)
+	*p = x
+	return p
+}
+
+func (x TxnCompareTarget) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TxnCompareTarget) Descriptor() protoreflect.EnumDescriptor {
+	return file_raftkv_v1_raft_proto_enumTypes[3].Descriptor()
+}
+
+func (TxnCompareTarget) Type() protoreflect.EnumType {
+	return &file_raftkv_v1_raft_proto_enumTypes[3]
+}
+
+func (x TxnCompareTarget) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TxnCompareTarget.Descriptor instead.
+func (TxnCompareTarget) EnumDescriptor() ([]byte, []int) {
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{3}
+}
+
+type TxnOpType int32
+
+const (
+	TxnOpType_TXN_OP_TYPE_UNSPECIFIED TxnOpType = 0
+	TxnOpType_TXN_OP_TYPE_PUT         TxnOpType = 1
+	TxnOpType_TXN_OP_TYPE_DELETE      TxnOpType = 2
+)
+
+// Enum value maps for TxnOpType.
+var (
+	TxnOpType_name = map[int32]string{
+		0: "TXN_OP_TYPE_UNSPECIFIED",
+		1: "TXN_OP_TYPE_PUT",
+		2: "TXN_OP_TYPE_DELETE",
+	}
+	TxnOpType_value = map[string]int32{
+		"TXN_OP_TYPE_UNSPECIFIED": 0,
+		"TXN_OP_TYPE_PUT":         1,
+		"TXN_OP_TYPE_DELETE":      2,
+	}
+)
+
+func (x TxnOpType) Enum() *TxnOpType {
+	p := new(TxnOpType)
+	*p = x
+	return p
+}
+
+func (x TxnOpType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TxnOpType) Descriptor() protoreflect.EnumDescriptor {
+	return file_raftkv_v1_raft_proto_enumTypes[4].Descriptor()
+}
+
+func (TxnOpType) Type() protoreflect.EnumType {
+	return &file_raftkv_v1_raft_proto_enumTypes[4]
+}
+
+func (x TxnOpType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TxnOpType.Descriptor instead.
+func (TxnOpType) EnumDescriptor() ([]byte, []int) {
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{4}
 }
 
 type Member struct {
@@ -316,6 +417,134 @@ func (x *LogEntry) GetData() []byte {
 	return nil
 }
 
+type TxnCondition struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Key            string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Target         TxnCompareTarget       `protobuf:"varint,2,opt,name=target,proto3,enum=raftkv.v1.TxnCompareTarget" json:"target,omitempty"`
+	ExpectedExists bool                   `protobuf:"varint,3,opt,name=expected_exists,json=expectedExists,proto3" json:"expected_exists,omitempty"`
+	ExpectedValue  []byte                 `protobuf:"bytes,4,opt,name=expected_value,json=expectedValue,proto3" json:"expected_value,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *TxnCondition) Reset() {
+	*x = TxnCondition{}
+	mi := &file_raftkv_v1_raft_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnCondition) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnCondition) ProtoMessage() {}
+
+func (x *TxnCondition) ProtoReflect() protoreflect.Message {
+	mi := &file_raftkv_v1_raft_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnCondition.ProtoReflect.Descriptor instead.
+func (*TxnCondition) Descriptor() ([]byte, []int) {
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *TxnCondition) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *TxnCondition) GetTarget() TxnCompareTarget {
+	if x != nil {
+		return x.Target
+	}
+	return TxnCompareTarget_TXN_COMPARE_TARGET_UNSPECIFIED
+}
+
+func (x *TxnCondition) GetExpectedExists() bool {
+	if x != nil {
+		return x.ExpectedExists
+	}
+	return false
+}
+
+func (x *TxnCondition) GetExpectedValue() []byte {
+	if x != nil {
+		return x.ExpectedValue
+	}
+	return nil
+}
+
+type TxnOp struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Type          TxnOpType              `protobuf:"varint,1,opt,name=type,proto3,enum=raftkv.v1.TxnOpType" json:"type,omitempty"`
+	Key           string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	Value         []byte                 `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnOp) Reset() {
+	*x = TxnOp{}
+	mi := &file_raftkv_v1_raft_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnOp) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnOp) ProtoMessage() {}
+
+func (x *TxnOp) ProtoReflect() protoreflect.Message {
+	mi := &file_raftkv_v1_raft_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnOp.ProtoReflect.Descriptor instead.
+func (*TxnOp) Descriptor() ([]byte, []int) {
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *TxnOp) GetType() TxnOpType {
+	if x != nil {
+		return x.Type
+	}
+	return TxnOpType_TXN_OP_TYPE_UNSPECIFIED
+}
+
+func (x *TxnOp) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *TxnOp) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
 type Command struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	Type              CommandType            `protobuf:"varint,1,opt,name=type,proto3,enum=raftkv.v1.CommandType" json:"type,omitempty"`
@@ -327,13 +556,15 @@ type Command struct {
 	ExpectedValue     []byte                 `protobuf:"bytes,7,opt,name=expected_value,json=expectedValue,proto3" json:"expected_value,omitempty"`
 	ExpectedPresent   bool                   `protobuf:"varint,8,opt,name=expected_present,json=expectedPresent,proto3" json:"expected_present,omitempty"`
 	ConfigData        []byte                 `protobuf:"bytes,9,opt,name=config_data,json=configData,proto3" json:"config_data,omitempty"`
+	TxnConditions     []*TxnCondition        `protobuf:"bytes,10,rep,name=txn_conditions,json=txnConditions,proto3" json:"txn_conditions,omitempty"`
+	TxnOps            []*TxnOp               `protobuf:"bytes,11,rep,name=txn_ops,json=txnOps,proto3" json:"txn_ops,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Command) Reset() {
 	*x = Command{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[2]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -345,7 +576,7 @@ func (x *Command) String() string {
 func (*Command) ProtoMessage() {}
 
 func (x *Command) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[2]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -358,7 +589,7 @@ func (x *Command) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Command.ProtoReflect.Descriptor instead.
 func (*Command) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{2}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Command) GetType() CommandType {
@@ -424,6 +655,20 @@ func (x *Command) GetConfigData() []byte {
 	return nil
 }
 
+func (x *Command) GetTxnConditions() []*TxnCondition {
+	if x != nil {
+		return x.TxnConditions
+	}
+	return nil
+}
+
+func (x *Command) GetTxnOps() []*TxnOp {
+	if x != nil {
+		return x.TxnOps
+	}
+	return nil
+}
+
 type RequestVoteRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Term          uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
@@ -436,7 +681,7 @@ type RequestVoteRequest struct {
 
 func (x *RequestVoteRequest) Reset() {
 	*x = RequestVoteRequest{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[3]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -448,7 +693,7 @@ func (x *RequestVoteRequest) String() string {
 func (*RequestVoteRequest) ProtoMessage() {}
 
 func (x *RequestVoteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[3]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -461,7 +706,7 @@ func (x *RequestVoteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestVoteRequest.ProtoReflect.Descriptor instead.
 func (*RequestVoteRequest) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{3}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *RequestVoteRequest) GetTerm() uint64 {
@@ -502,7 +747,7 @@ type RequestVoteResponse struct {
 
 func (x *RequestVoteResponse) Reset() {
 	*x = RequestVoteResponse{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[4]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -514,7 +759,7 @@ func (x *RequestVoteResponse) String() string {
 func (*RequestVoteResponse) ProtoMessage() {}
 
 func (x *RequestVoteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[4]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -527,7 +772,7 @@ func (x *RequestVoteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestVoteResponse.ProtoReflect.Descriptor instead.
 func (*RequestVoteResponse) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{4}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *RequestVoteResponse) GetTerm() uint64 {
@@ -556,7 +801,7 @@ type PreVoteRequest struct {
 
 func (x *PreVoteRequest) Reset() {
 	*x = PreVoteRequest{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[5]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -568,7 +813,7 @@ func (x *PreVoteRequest) String() string {
 func (*PreVoteRequest) ProtoMessage() {}
 
 func (x *PreVoteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[5]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -581,7 +826,7 @@ func (x *PreVoteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreVoteRequest.ProtoReflect.Descriptor instead.
 func (*PreVoteRequest) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{5}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *PreVoteRequest) GetTerm() uint64 {
@@ -622,7 +867,7 @@ type PreVoteResponse struct {
 
 func (x *PreVoteResponse) Reset() {
 	*x = PreVoteResponse{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[6]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -634,7 +879,7 @@ func (x *PreVoteResponse) String() string {
 func (*PreVoteResponse) ProtoMessage() {}
 
 func (x *PreVoteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[6]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -647,7 +892,7 @@ func (x *PreVoteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreVoteResponse.ProtoReflect.Descriptor instead.
 func (*PreVoteResponse) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{6}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *PreVoteResponse) GetTerm() uint64 {
@@ -678,7 +923,7 @@ type AppendEntriesRequest struct {
 
 func (x *AppendEntriesRequest) Reset() {
 	*x = AppendEntriesRequest{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[7]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -690,7 +935,7 @@ func (x *AppendEntriesRequest) String() string {
 func (*AppendEntriesRequest) ProtoMessage() {}
 
 func (x *AppendEntriesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[7]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -703,7 +948,7 @@ func (x *AppendEntriesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendEntriesRequest.ProtoReflect.Descriptor instead.
 func (*AppendEntriesRequest) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{7}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *AppendEntriesRequest) GetTerm() uint64 {
@@ -761,7 +1006,7 @@ type AppendEntriesResponse struct {
 
 func (x *AppendEntriesResponse) Reset() {
 	*x = AppendEntriesResponse{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[8]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -773,7 +1018,7 @@ func (x *AppendEntriesResponse) String() string {
 func (*AppendEntriesResponse) ProtoMessage() {}
 
 func (x *AppendEntriesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[8]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -786,7 +1031,7 @@ func (x *AppendEntriesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendEntriesResponse.ProtoReflect.Descriptor instead.
 func (*AppendEntriesResponse) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{8}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *AppendEntriesResponse) GetTerm() uint64 {
@@ -840,7 +1085,7 @@ type InstallSnapshotRequest struct {
 
 func (x *InstallSnapshotRequest) Reset() {
 	*x = InstallSnapshotRequest{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[9]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -852,7 +1097,7 @@ func (x *InstallSnapshotRequest) String() string {
 func (*InstallSnapshotRequest) ProtoMessage() {}
 
 func (x *InstallSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[9]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -865,7 +1110,7 @@ func (x *InstallSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InstallSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*InstallSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{9}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *InstallSnapshotRequest) GetTerm() uint64 {
@@ -933,7 +1178,7 @@ type InstallSnapshotResponse struct {
 
 func (x *InstallSnapshotResponse) Reset() {
 	*x = InstallSnapshotResponse{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[10]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -945,7 +1190,7 @@ func (x *InstallSnapshotResponse) String() string {
 func (*InstallSnapshotResponse) ProtoMessage() {}
 
 func (x *InstallSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[10]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -958,7 +1203,7 @@ func (x *InstallSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InstallSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*InstallSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{10}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *InstallSnapshotResponse) GetTerm() uint64 {
@@ -978,7 +1223,7 @@ type TimeoutNowRequest struct {
 
 func (x *TimeoutNowRequest) Reset() {
 	*x = TimeoutNowRequest{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[11]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -990,7 +1235,7 @@ func (x *TimeoutNowRequest) String() string {
 func (*TimeoutNowRequest) ProtoMessage() {}
 
 func (x *TimeoutNowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[11]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1003,7 +1248,7 @@ func (x *TimeoutNowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimeoutNowRequest.ProtoReflect.Descriptor instead.
 func (*TimeoutNowRequest) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{11}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *TimeoutNowRequest) GetTerm() uint64 {
@@ -1029,7 +1274,7 @@ type TimeoutNowResponse struct {
 
 func (x *TimeoutNowResponse) Reset() {
 	*x = TimeoutNowResponse{}
-	mi := &file_raftkv_v1_raft_proto_msgTypes[12]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1041,7 +1286,7 @@ func (x *TimeoutNowResponse) String() string {
 func (*TimeoutNowResponse) ProtoMessage() {}
 
 func (x *TimeoutNowResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_raftkv_v1_raft_proto_msgTypes[12]
+	mi := &file_raftkv_v1_raft_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1054,7 +1299,7 @@ func (x *TimeoutNowResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimeoutNowResponse.ProtoReflect.Descriptor instead.
 func (*TimeoutNowResponse) Descriptor() ([]byte, []int) {
-	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{12}
+	return file_raftkv_v1_raft_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TimeoutNowResponse) GetTerm() uint64 {
@@ -1078,7 +1323,16 @@ const file_raftkv_v1_raft_proto_rawDesc = "" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12(\n" +
 	"\x04kind\x18\x03 \x01(\x0e2\x14.raftkv.v1.EntryKindR\x04kind\x12.\n" +
 	"\x13timestamp_unix_nano\x18\x04 \x01(\x03R\x11timestampUnixNano\x12\x12\n" +
-	"\x04data\x18\x05 \x01(\fR\x04data\"\xaf\x02\n" +
+	"\x04data\x18\x05 \x01(\fR\x04data\"\xa5\x01\n" +
+	"\fTxnCondition\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x123\n" +
+	"\x06target\x18\x02 \x01(\x0e2\x1b.raftkv.v1.TxnCompareTargetR\x06target\x12'\n" +
+	"\x0fexpected_exists\x18\x03 \x01(\bR\x0eexpectedExists\x12%\n" +
+	"\x0eexpected_value\x18\x04 \x01(\fR\rexpectedValue\"Y\n" +
+	"\x05TxnOp\x12(\n" +
+	"\x04type\x18\x01 \x01(\x0e2\x14.raftkv.v1.TxnOpTypeR\x04type\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x03 \x01(\fR\x05value\"\x9a\x03\n" +
 	"\aCommand\x12*\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x16.raftkv.v1.CommandTypeR\x04type\x12\x1b\n" +
 	"\tclient_id\x18\x02 \x01(\tR\bclientId\x12\x10\n" +
@@ -1089,7 +1343,10 @@ const file_raftkv_v1_raft_proto_rawDesc = "" +
 	"\x0eexpected_value\x18\a \x01(\fR\rexpectedValue\x12)\n" +
 	"\x10expected_present\x18\b \x01(\bR\x0fexpectedPresent\x12\x1f\n" +
 	"\vconfig_data\x18\t \x01(\fR\n" +
-	"configData\"\x95\x01\n" +
+	"configData\x12>\n" +
+	"\x0etxn_conditions\x18\n" +
+	" \x03(\v2\x17.raftkv.v1.TxnConditionR\rtxnConditions\x12)\n" +
+	"\atxn_ops\x18\v \x03(\v2\x10.raftkv.v1.TxnOpR\x06txnOps\"\x95\x01\n" +
 	"\x12RequestVoteRequest\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12!\n" +
 	"\fcandidate_id\x18\x02 \x01(\tR\vcandidateId\x12$\n" +
@@ -1147,14 +1404,23 @@ const file_raftkv_v1_raft_proto_rawDesc = "" +
 	"MemberRole\x12\x1b\n" +
 	"\x17MEMBER_ROLE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11MEMBER_ROLE_VOTER\x10\x01\x12\x17\n" +
-	"\x13MEMBER_ROLE_LEARNER\x10\x02*\xa8\x01\n" +
+	"\x13MEMBER_ROLE_LEARNER\x10\x02*\xbe\x01\n" +
 	"\vCommandType\x12\x1c\n" +
 	"\x18COMMAND_TYPE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10COMMAND_TYPE_PUT\x10\x01\x12\x17\n" +
 	"\x13COMMAND_TYPE_DELETE\x10\x02\x12\x14\n" +
 	"\x10COMMAND_TYPE_CAS\x10\x03\x12\x16\n" +
 	"\x12COMMAND_TYPE_NO_OP\x10\x04\x12\x1e\n" +
-	"\x1aCOMMAND_TYPE_CONFIG_CHANGE\x10\x052\x98\x03\n" +
+	"\x1aCOMMAND_TYPE_CONFIG_CHANGE\x10\x05\x12\x14\n" +
+	"\x10COMMAND_TYPE_TXN\x10\x06*s\n" +
+	"\x10TxnCompareTarget\x12\"\n" +
+	"\x1eTXN_COMPARE_TARGET_UNSPECIFIED\x10\x00\x12\x1d\n" +
+	"\x19TXN_COMPARE_TARGET_EXISTS\x10\x01\x12\x1c\n" +
+	"\x18TXN_COMPARE_TARGET_VALUE\x10\x02*U\n" +
+	"\tTxnOpType\x12\x1b\n" +
+	"\x17TXN_OP_TYPE_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fTXN_OP_TYPE_PUT\x10\x01\x12\x16\n" +
+	"\x12TXN_OP_TYPE_DELETE\x10\x022\x98\x03\n" +
 	"\vRaftService\x12L\n" +
 	"\vRequestVote\x12\x1d.raftkv.v1.RequestVoteRequest\x1a\x1e.raftkv.v1.RequestVoteResponse\x12@\n" +
 	"\aPreVote\x12\x19.raftkv.v1.PreVoteRequest\x1a\x1a.raftkv.v1.PreVoteResponse\x12R\n" +
@@ -1177,47 +1443,55 @@ func file_raftkv_v1_raft_proto_rawDescGZIP() []byte {
 	return file_raftkv_v1_raft_proto_rawDescData
 }
 
-var file_raftkv_v1_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_raftkv_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_raftkv_v1_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_raftkv_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_raftkv_v1_raft_proto_goTypes = []any{
 	(EntryKind)(0),                  // 0: raftkv.v1.EntryKind
 	(MemberRole)(0),                 // 1: raftkv.v1.MemberRole
 	(CommandType)(0),                // 2: raftkv.v1.CommandType
-	(*Member)(nil),                  // 3: raftkv.v1.Member
-	(*LogEntry)(nil),                // 4: raftkv.v1.LogEntry
-	(*Command)(nil),                 // 5: raftkv.v1.Command
-	(*RequestVoteRequest)(nil),      // 6: raftkv.v1.RequestVoteRequest
-	(*RequestVoteResponse)(nil),     // 7: raftkv.v1.RequestVoteResponse
-	(*PreVoteRequest)(nil),          // 8: raftkv.v1.PreVoteRequest
-	(*PreVoteResponse)(nil),         // 9: raftkv.v1.PreVoteResponse
-	(*AppendEntriesRequest)(nil),    // 10: raftkv.v1.AppendEntriesRequest
-	(*AppendEntriesResponse)(nil),   // 11: raftkv.v1.AppendEntriesResponse
-	(*InstallSnapshotRequest)(nil),  // 12: raftkv.v1.InstallSnapshotRequest
-	(*InstallSnapshotResponse)(nil), // 13: raftkv.v1.InstallSnapshotResponse
-	(*TimeoutNowRequest)(nil),       // 14: raftkv.v1.TimeoutNowRequest
-	(*TimeoutNowResponse)(nil),      // 15: raftkv.v1.TimeoutNowResponse
+	(TxnCompareTarget)(0),           // 3: raftkv.v1.TxnCompareTarget
+	(TxnOpType)(0),                  // 4: raftkv.v1.TxnOpType
+	(*Member)(nil),                  // 5: raftkv.v1.Member
+	(*LogEntry)(nil),                // 6: raftkv.v1.LogEntry
+	(*TxnCondition)(nil),            // 7: raftkv.v1.TxnCondition
+	(*TxnOp)(nil),                   // 8: raftkv.v1.TxnOp
+	(*Command)(nil),                 // 9: raftkv.v1.Command
+	(*RequestVoteRequest)(nil),      // 10: raftkv.v1.RequestVoteRequest
+	(*RequestVoteResponse)(nil),     // 11: raftkv.v1.RequestVoteResponse
+	(*PreVoteRequest)(nil),          // 12: raftkv.v1.PreVoteRequest
+	(*PreVoteResponse)(nil),         // 13: raftkv.v1.PreVoteResponse
+	(*AppendEntriesRequest)(nil),    // 14: raftkv.v1.AppendEntriesRequest
+	(*AppendEntriesResponse)(nil),   // 15: raftkv.v1.AppendEntriesResponse
+	(*InstallSnapshotRequest)(nil),  // 16: raftkv.v1.InstallSnapshotRequest
+	(*InstallSnapshotResponse)(nil), // 17: raftkv.v1.InstallSnapshotResponse
+	(*TimeoutNowRequest)(nil),       // 18: raftkv.v1.TimeoutNowRequest
+	(*TimeoutNowResponse)(nil),      // 19: raftkv.v1.TimeoutNowResponse
 }
 var file_raftkv_v1_raft_proto_depIdxs = []int32{
 	1,  // 0: raftkv.v1.Member.role:type_name -> raftkv.v1.MemberRole
 	0,  // 1: raftkv.v1.LogEntry.kind:type_name -> raftkv.v1.EntryKind
-	2,  // 2: raftkv.v1.Command.type:type_name -> raftkv.v1.CommandType
-	4,  // 3: raftkv.v1.AppendEntriesRequest.entries:type_name -> raftkv.v1.LogEntry
-	3,  // 4: raftkv.v1.InstallSnapshotRequest.membership:type_name -> raftkv.v1.Member
-	6,  // 5: raftkv.v1.RaftService.RequestVote:input_type -> raftkv.v1.RequestVoteRequest
-	8,  // 6: raftkv.v1.RaftService.PreVote:input_type -> raftkv.v1.PreVoteRequest
-	10, // 7: raftkv.v1.RaftService.AppendEntries:input_type -> raftkv.v1.AppendEntriesRequest
-	12, // 8: raftkv.v1.RaftService.InstallSnapshot:input_type -> raftkv.v1.InstallSnapshotRequest
-	14, // 9: raftkv.v1.RaftService.TimeoutNow:input_type -> raftkv.v1.TimeoutNowRequest
-	7,  // 10: raftkv.v1.RaftService.RequestVote:output_type -> raftkv.v1.RequestVoteResponse
-	9,  // 11: raftkv.v1.RaftService.PreVote:output_type -> raftkv.v1.PreVoteResponse
-	11, // 12: raftkv.v1.RaftService.AppendEntries:output_type -> raftkv.v1.AppendEntriesResponse
-	13, // 13: raftkv.v1.RaftService.InstallSnapshot:output_type -> raftkv.v1.InstallSnapshotResponse
-	15, // 14: raftkv.v1.RaftService.TimeoutNow:output_type -> raftkv.v1.TimeoutNowResponse
-	10, // [10:15] is the sub-list for method output_type
-	5,  // [5:10] is the sub-list for method input_type
-	5,  // [5:5] is the sub-list for extension type_name
-	5,  // [5:5] is the sub-list for extension extendee
-	0,  // [0:5] is the sub-list for field type_name
+	3,  // 2: raftkv.v1.TxnCondition.target:type_name -> raftkv.v1.TxnCompareTarget
+	4,  // 3: raftkv.v1.TxnOp.type:type_name -> raftkv.v1.TxnOpType
+	2,  // 4: raftkv.v1.Command.type:type_name -> raftkv.v1.CommandType
+	7,  // 5: raftkv.v1.Command.txn_conditions:type_name -> raftkv.v1.TxnCondition
+	8,  // 6: raftkv.v1.Command.txn_ops:type_name -> raftkv.v1.TxnOp
+	6,  // 7: raftkv.v1.AppendEntriesRequest.entries:type_name -> raftkv.v1.LogEntry
+	5,  // 8: raftkv.v1.InstallSnapshotRequest.membership:type_name -> raftkv.v1.Member
+	10, // 9: raftkv.v1.RaftService.RequestVote:input_type -> raftkv.v1.RequestVoteRequest
+	12, // 10: raftkv.v1.RaftService.PreVote:input_type -> raftkv.v1.PreVoteRequest
+	14, // 11: raftkv.v1.RaftService.AppendEntries:input_type -> raftkv.v1.AppendEntriesRequest
+	16, // 12: raftkv.v1.RaftService.InstallSnapshot:input_type -> raftkv.v1.InstallSnapshotRequest
+	18, // 13: raftkv.v1.RaftService.TimeoutNow:input_type -> raftkv.v1.TimeoutNowRequest
+	11, // 14: raftkv.v1.RaftService.RequestVote:output_type -> raftkv.v1.RequestVoteResponse
+	13, // 15: raftkv.v1.RaftService.PreVote:output_type -> raftkv.v1.PreVoteResponse
+	15, // 16: raftkv.v1.RaftService.AppendEntries:output_type -> raftkv.v1.AppendEntriesResponse
+	17, // 17: raftkv.v1.RaftService.InstallSnapshot:output_type -> raftkv.v1.InstallSnapshotResponse
+	19, // 18: raftkv.v1.RaftService.TimeoutNow:output_type -> raftkv.v1.TimeoutNowResponse
+	14, // [14:19] is the sub-list for method output_type
+	9,  // [9:14] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_raftkv_v1_raft_proto_init() }
@@ -1230,8 +1504,8 @@ func file_raftkv_v1_raft_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_raftkv_v1_raft_proto_rawDesc), len(file_raftkv_v1_raft_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   13,
+			NumEnums:      5,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

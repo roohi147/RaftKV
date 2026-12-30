@@ -909,11 +909,147 @@ func (x *ScanPrefixResponse) GetReadIndex() uint64 {
 	return 0
 }
 
+type TxnRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conditions    []*TxnCondition        `protobuf:"bytes,1,rep,name=conditions,proto3" json:"conditions,omitempty"`
+	Ops           []*TxnOp               `protobuf:"bytes,2,rep,name=ops,proto3" json:"ops,omitempty"`
+	ClientId      string                 `protobuf:"bytes,3,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	Seq           uint64                 `protobuf:"varint,4,opt,name=seq,proto3" json:"seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnRequest) Reset() {
+	*x = TxnRequest{}
+	mi := &file_raftkv_v1_kv_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnRequest) ProtoMessage() {}
+
+func (x *TxnRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_raftkv_v1_kv_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnRequest.ProtoReflect.Descriptor instead.
+func (*TxnRequest) Descriptor() ([]byte, []int) {
+	return file_raftkv_v1_kv_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *TxnRequest) GetConditions() []*TxnCondition {
+	if x != nil {
+		return x.Conditions
+	}
+	return nil
+}
+
+func (x *TxnRequest) GetOps() []*TxnOp {
+	if x != nil {
+		return x.Ops
+	}
+	return nil
+}
+
+func (x *TxnRequest) GetClientId() string {
+	if x != nil {
+		return x.ClientId
+	}
+	return ""
+}
+
+func (x *TxnRequest) GetSeq() uint64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+type TxnResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Succeeded     bool                   `protobuf:"varint,1,opt,name=succeeded,proto3" json:"succeeded,omitempty"`
+	AppliedOps    uint64                 `protobuf:"varint,2,opt,name=applied_ops,json=appliedOps,proto3" json:"applied_ops,omitempty"`
+	Deduplicated  bool                   `protobuf:"varint,3,opt,name=deduplicated,proto3" json:"deduplicated,omitempty"`
+	FailedKey     string                 `protobuf:"bytes,4,opt,name=failed_key,json=failedKey,proto3" json:"failed_key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnResponse) Reset() {
+	*x = TxnResponse{}
+	mi := &file_raftkv_v1_kv_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnResponse) ProtoMessage() {}
+
+func (x *TxnResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_raftkv_v1_kv_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnResponse.ProtoReflect.Descriptor instead.
+func (*TxnResponse) Descriptor() ([]byte, []int) {
+	return file_raftkv_v1_kv_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *TxnResponse) GetSucceeded() bool {
+	if x != nil {
+		return x.Succeeded
+	}
+	return false
+}
+
+func (x *TxnResponse) GetAppliedOps() uint64 {
+	if x != nil {
+		return x.AppliedOps
+	}
+	return 0
+}
+
+func (x *TxnResponse) GetDeduplicated() bool {
+	if x != nil {
+		return x.Deduplicated
+	}
+	return false
+}
+
+func (x *TxnResponse) GetFailedKey() string {
+	if x != nil {
+		return x.FailedKey
+	}
+	return ""
+}
+
 var File_raftkv_v1_kv_proto protoreflect.FileDescriptor
 
 const file_raftkv_v1_kv_proto_rawDesc = "" +
 	"\n" +
-	"\x12raftkv/v1/kv.proto\x12\traftkv.v1\"W\n" +
+	"\x12raftkv/v1/kv.proto\x12\traftkv.v1\x1a\x14raftkv/v1/raft.proto\"W\n" +
 	"\n" +
 	"LeaderHint\x12\x1b\n" +
 	"\tleader_id\x18\x01 \x01(\tR\bleaderId\x12,\n" +
@@ -983,7 +1119,22 @@ const file_raftkv_v1_kv_proto_rawDesc = "" +
 	"nextCursor\x12\x19\n" +
 	"\bhas_more\x18\x03 \x01(\bR\ahasMore\x12\x1d\n" +
 	"\n" +
-	"read_index\x18\x04 \x01(\x04R\treadIndex2\x91\x03\n" +
+	"read_index\x18\x04 \x01(\x04R\treadIndex\"\x98\x01\n" +
+	"\n" +
+	"TxnRequest\x127\n" +
+	"\n" +
+	"conditions\x18\x01 \x03(\v2\x17.raftkv.v1.TxnConditionR\n" +
+	"conditions\x12\"\n" +
+	"\x03ops\x18\x02 \x03(\v2\x10.raftkv.v1.TxnOpR\x03ops\x12\x1b\n" +
+	"\tclient_id\x18\x03 \x01(\tR\bclientId\x12\x10\n" +
+	"\x03seq\x18\x04 \x01(\x04R\x03seq\"\x8f\x01\n" +
+	"\vTxnResponse\x12\x1c\n" +
+	"\tsucceeded\x18\x01 \x01(\bR\tsucceeded\x12\x1f\n" +
+	"\vapplied_ops\x18\x02 \x01(\x04R\n" +
+	"appliedOps\x12\"\n" +
+	"\fdeduplicated\x18\x03 \x01(\bR\fdeduplicated\x12\x1d\n" +
+	"\n" +
+	"failed_key\x18\x04 \x01(\tR\tfailedKey2\xc7\x03\n" +
 	"\tKVService\x124\n" +
 	"\x03Put\x12\x15.raftkv.v1.PutRequest\x1a\x16.raftkv.v1.PutResponse\x124\n" +
 	"\x03Get\x12\x15.raftkv.v1.GetRequest\x1a\x16.raftkv.v1.GetResponse\x12=\n" +
@@ -991,7 +1142,8 @@ const file_raftkv_v1_kv_proto_rawDesc = "" +
 	"\x0eCompareAndSwap\x12 .raftkv.v1.CompareAndSwapRequest\x1a!.raftkv.v1.CompareAndSwapResponse\x127\n" +
 	"\x04Scan\x12\x16.raftkv.v1.ScanRequest\x1a\x17.raftkv.v1.ScanResponse\x12I\n" +
 	"\n" +
-	"ScanPrefix\x12\x1c.raftkv.v1.ScanPrefixRequest\x1a\x1d.raftkv.v1.ScanPrefixResponseB\x90\x01\n" +
+	"ScanPrefix\x12\x1c.raftkv.v1.ScanPrefixRequest\x1a\x1d.raftkv.v1.ScanPrefixResponse\x124\n" +
+	"\x03Txn\x12\x15.raftkv.v1.TxnRequest\x1a\x16.raftkv.v1.TxnResponseB\x90\x01\n" +
 	"\rcom.raftkv.v1B\aKvProtoP\x01Z1github.com/roohi147/raftkv/gen/raftkv/v1;raftkvv1\xa2\x02\x03RXX\xaa\x02\tRaftkv.V1\xca\x02\tRaftkv\\V1\xe2\x02\x15Raftkv\\V1\\GPBMetadata\xea\x02\n" +
 	"Raftkv::V1b\x06proto3"
 
@@ -1007,7 +1159,7 @@ func file_raftkv_v1_kv_proto_rawDescGZIP() []byte {
 	return file_raftkv_v1_kv_proto_rawDescData
 }
 
-var file_raftkv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_raftkv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_raftkv_v1_kv_proto_goTypes = []any{
 	(*LeaderHint)(nil),             // 0: raftkv.v1.LeaderHint
 	(*PutRequest)(nil),             // 1: raftkv.v1.PutRequest
@@ -1023,27 +1175,35 @@ var file_raftkv_v1_kv_proto_goTypes = []any{
 	(*ScanResponse)(nil),           // 11: raftkv.v1.ScanResponse
 	(*ScanPrefixRequest)(nil),      // 12: raftkv.v1.ScanPrefixRequest
 	(*ScanPrefixResponse)(nil),     // 13: raftkv.v1.ScanPrefixResponse
+	(*TxnRequest)(nil),             // 14: raftkv.v1.TxnRequest
+	(*TxnResponse)(nil),            // 15: raftkv.v1.TxnResponse
+	(*TxnCondition)(nil),           // 16: raftkv.v1.TxnCondition
+	(*TxnOp)(nil),                  // 17: raftkv.v1.TxnOp
 }
 var file_raftkv_v1_kv_proto_depIdxs = []int32{
 	9,  // 0: raftkv.v1.ScanResponse.items:type_name -> raftkv.v1.KeyValue
 	9,  // 1: raftkv.v1.ScanPrefixResponse.items:type_name -> raftkv.v1.KeyValue
-	1,  // 2: raftkv.v1.KVService.Put:input_type -> raftkv.v1.PutRequest
-	3,  // 3: raftkv.v1.KVService.Get:input_type -> raftkv.v1.GetRequest
-	5,  // 4: raftkv.v1.KVService.Delete:input_type -> raftkv.v1.DeleteRequest
-	7,  // 5: raftkv.v1.KVService.CompareAndSwap:input_type -> raftkv.v1.CompareAndSwapRequest
-	10, // 6: raftkv.v1.KVService.Scan:input_type -> raftkv.v1.ScanRequest
-	12, // 7: raftkv.v1.KVService.ScanPrefix:input_type -> raftkv.v1.ScanPrefixRequest
-	2,  // 8: raftkv.v1.KVService.Put:output_type -> raftkv.v1.PutResponse
-	4,  // 9: raftkv.v1.KVService.Get:output_type -> raftkv.v1.GetResponse
-	6,  // 10: raftkv.v1.KVService.Delete:output_type -> raftkv.v1.DeleteResponse
-	8,  // 11: raftkv.v1.KVService.CompareAndSwap:output_type -> raftkv.v1.CompareAndSwapResponse
-	11, // 12: raftkv.v1.KVService.Scan:output_type -> raftkv.v1.ScanResponse
-	13, // 13: raftkv.v1.KVService.ScanPrefix:output_type -> raftkv.v1.ScanPrefixResponse
-	8,  // [8:14] is the sub-list for method output_type
-	2,  // [2:8] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	16, // 2: raftkv.v1.TxnRequest.conditions:type_name -> raftkv.v1.TxnCondition
+	17, // 3: raftkv.v1.TxnRequest.ops:type_name -> raftkv.v1.TxnOp
+	1,  // 4: raftkv.v1.KVService.Put:input_type -> raftkv.v1.PutRequest
+	3,  // 5: raftkv.v1.KVService.Get:input_type -> raftkv.v1.GetRequest
+	5,  // 6: raftkv.v1.KVService.Delete:input_type -> raftkv.v1.DeleteRequest
+	7,  // 7: raftkv.v1.KVService.CompareAndSwap:input_type -> raftkv.v1.CompareAndSwapRequest
+	10, // 8: raftkv.v1.KVService.Scan:input_type -> raftkv.v1.ScanRequest
+	12, // 9: raftkv.v1.KVService.ScanPrefix:input_type -> raftkv.v1.ScanPrefixRequest
+	14, // 10: raftkv.v1.KVService.Txn:input_type -> raftkv.v1.TxnRequest
+	2,  // 11: raftkv.v1.KVService.Put:output_type -> raftkv.v1.PutResponse
+	4,  // 12: raftkv.v1.KVService.Get:output_type -> raftkv.v1.GetResponse
+	6,  // 13: raftkv.v1.KVService.Delete:output_type -> raftkv.v1.DeleteResponse
+	8,  // 14: raftkv.v1.KVService.CompareAndSwap:output_type -> raftkv.v1.CompareAndSwapResponse
+	11, // 15: raftkv.v1.KVService.Scan:output_type -> raftkv.v1.ScanResponse
+	13, // 16: raftkv.v1.KVService.ScanPrefix:output_type -> raftkv.v1.ScanPrefixResponse
+	15, // 17: raftkv.v1.KVService.Txn:output_type -> raftkv.v1.TxnResponse
+	11, // [11:18] is the sub-list for method output_type
+	4,  // [4:11] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_raftkv_v1_kv_proto_init() }
@@ -1051,13 +1211,14 @@ func file_raftkv_v1_kv_proto_init() {
 	if File_raftkv_v1_kv_proto != nil {
 		return
 	}
+	file_raftkv_v1_raft_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_raftkv_v1_kv_proto_rawDesc), len(file_raftkv_v1_kv_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
