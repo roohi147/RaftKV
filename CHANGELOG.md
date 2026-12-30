@@ -61,3 +61,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed `LSMEngine` error paths so created SSTable readers/files are closed & removed on `MANIFEST` failure and `nextWALNum` rolls back cleanly on failed WAL rotation; added manifest-failure FD/tombstone safety test.
   - Extended `test/linearizability` multi-key Porcupine suite to cover `Scan` (`[start, end)`), conditional `Txn`, TCP proxy forwarding delays, snapshot creation, and minority partitions alongside 20-run `-long-chaos` (21,600 ops, 0 violations).
   - Upgraded `golang.org/x/net` to `v0.64.0` resolving `GO-2026-7051` (`govulncheck ./...` zero findings), validated deploy YAML/JSON manifests, and saved fresh benchmark telemetry in `docs/benchmark-results/`.
+- Portfolio Preparation & Release Engineering (`feat/raftkv-production-hardening`):
+  - Added `docs/PORTFOLIO_OVERVIEW.md` and `docs/ENGINEERING_CASE_STUDIES.md` (snapshot fallback pinning, `CheckQuorum` & large-request stalls, `LSMEngine` manifest-failure FD/file cleanup).
+  - Updated `README.md`, `docs/ARCHITECTURE.md` (9-subsystem component diagram + Node Recovery path), `docs/BENCHMARKS.md` (Mermaid `xychart-beta` charts), and `scripts/demo.sh` (strict `[PASS]`/`[FAIL]` readiness & catch-up gates).

@@ -1,4 +1,4 @@
-# RaftKV 2.0
+# RaftKV
 
 [![CI](https://github.com/roohi147/raftkv/actions/workflows/ci.yml/badge.svg)](https://github.com/roohi147/raftkv/actions/workflows/ci.yml)
 ![Go Version](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go)
@@ -6,80 +6,119 @@
 
 **RaftKV** is a fault-tolerant, strongly consistent (linearizable) distributed key-value database implemented in **Go** on a **from-scratch Raft consensus engine** faithful to Ongaro & Ousterhout's extended Raft paper (Figure 2) and Ongaro's PhD dissertation — backed by a pluggable `storage.Engine` supporting both an `O(1)` copy-on-write B-tree `MemoryEngine` and a custom disk-backed `LSMEngine`, ordered `Scan`/`ScanPrefix` queries, single-entry atomic multi-key transactions, lock-free snapshot capture, resumable `InstallSnapshot` streaming, dynamic RBAC/certificate rotation, and Kubernetes/Helm deployment manifests.
 
+> See [docs/PORTFOLIO_OVERVIEW.md](./docs/PORTFOLIO_OVERVIEW.md) for a concise engineering & release overview and [docs/ENGINEERING_CASE_STUDIES.md](./docs/ENGINEERING_CASE_STUDIES.md) for deep-dives into production-hardening bugs fixed during verification.
+
 ---
 
 ## Features
 
-- **Consensus Engine (`internal/raft`):** Single-goroutine event loop owning all Raft state, implementing Figure 2 elections/replication, PreVote (§9.6), CheckQuorum (§4.2.3), election `NoOp` / Figure 8 commit barrier (§5.4.2), fast log backtracking (`ConflictTerm`/`ConflictIndex`), byte- & count-bounded batching and pipelining, resumable chunked `InstallSnapshot` (§7 / Fig. 13), `ReadIndex` (§6.4), `TimeoutNow` leadership transfer (§3.10), and single-server learner-to-voter membership transitions (§4.1).
+- **Consensus Engine (`internal/raft`):** Single-goroutine event loop owning all Raft state, implementing Figure 2 elections/replication, PreVote (§9.6), CheckQuorum (§4.2.3), election `NoOp` / Figure 8 commit barrier (§5.4.2), fast log backtracking (`ConflictTerm`/`ConflictIndex`), byte- & count-bounded batching and pipelining, bounded keepalive heartbeats during large `AppendEntries`/`InstallSnapshot` transfers, `ReadIndex` (§6.4), `TimeoutNow` leadership transfer (§3.10), and single-server learner-to-voter membership transitions (§4.1).
 - **Pluggable Storage Architecture (`internal/wal`, `internal/snapshot`, `internal/storage`, `internal/kv`):**
-  - **Consensus WAL (`internal/wal`):** Segmented CRC32C WAL with `always` (default) and 2 ms deferred-fsync `batch` policies, torn-tail recovery truncation vs. strict mid-log corruption refusal, and conflict truncation preserving `HardState`.
+  - **Consensus WAL (`internal/wal`):** Segmented CRC32C WAL with `always` (default) and 2 ms deferred-fsync `batch` policies, torn-tail recovery truncation vs. strict mid-log corruption refusal, single-allocation `EncodeEntryRecord`, and conflict truncation preserving `HardState`.
   - **Storage Engines (`internal/storage`):** Choose `--storage-engine=memory` (COW B-tree, `O(1)` lock-free snapshots) or `--storage-engine=lsm` (skiplist Memtable, dedicated storage WAL, 4 KiB CRC-block SSTables with sparse index & Bloom filter, atomic `MANIFEST`, refcounted L0->L1 compaction).
   - **Non-Blocking & Resumable Snapshots (`internal/snapshot`, `internal/server`):** `CaptureImmutableSnapshot` (`O(1)` lock-free handle capture) offloads encoding and disk persistence from `applyWorker`; `StagingStore` + `GetSnapshotTransferStatus` resume interrupted chunked transfers from the last durable CRC-verified offset.
-  - **Rich KV Semantics:** Linearizable `Put`, `Get`, `Delete`, `CompareAndSwap`, paginated `Scan` & `ScanPrefix` with CRC32C cursors and optional pinned consistent snapshots, single-entry atomic multi-key `Txn` (`IfExists`/`IfValue` + multi-mutation rollback/commit), and `(client_id, seq)` idempotent deduplication.
+  - **Rich KV Semantics:** Linearizable `Put`, `Get`, `Delete`, `CompareAndSwap`, paginated `[start, end)` `Scan` & `ScanPrefix` with CRC32C cursors and optional pinned consistent snapshots, single-entry atomic multi-key `Txn` (`IfExists`/`IfValue` + multi-mutation rollback/commit), and `(client_id, seq)` idempotent deduplication.
 - **Security & Operations (`internal/security`, `internal/metrics`, `pkg/client`, `cmd/raftkv`, `deploy/`):**
-  - TLS 1.3 mTLS (`CertReloader` with live rotation & expiry warnings), dynamic RBAC bearer tokens (`read`/`write`/`admin` roles, RFC3339 expiry, immediate revocation, live reload via watcher or `POST /admin/reload`), per-client rate limits, concurrency caps, and redacted security audit logs.
-  - Isolated per-node `prometheus` registry (`raftkv_*` metrics for Raft lag, election duration, AppendEntries failures, snapshot transfers, LSM compaction, and Bloom effectiveness) + Grafana dashboard + Prometheus alert rules.
-  - Kubernetes StatefulSet / PDB / Services (`deploy/k8s/`) and Helm chart (`deploy/helm/raftkv/`) alongside 3/5-node Docker Compose topologies (`deploy/compose/`).
+  - Enforced TLS 1.3 mTLS (`CertReloader` with live rotation & expiry warnings), dynamic RBAC bearer tokens (`read`/`write`/`admin` roles, RFC3339 expiry, immediate revocation, live reload via watcher or `POST /admin/reload`), per-client rate limits, concurrency caps, and redacted security audit logs (`govulncheck` clean).
+  - Isolated per-node Prometheus registry (`raftkv_*` metrics) + Grafana dashboard + Prometheus alert rules.
+  - Kubernetes StatefulSet / PDB / Services (`deploy/k8s/`) and Helm chart (`deploy/helm/raftkv/`) alongside 3/5-node Docker Compose stacks (`deploy/compose/`).
 
 ---
 
-## Architecture
+## Architecture & Component Responsibilities
 
 ```mermaid
 flowchart LR
     Client["Go SDK / raftkv CLI"] -->|gRPC TLS 1.3 + RBAC Bearer Token| Interceptors["Interceptors: Concurrency, Auth/RBAC, Rate Limit, Audit, Metrics"]
     Interceptors --> KV["KVService / AdminService (Put, Get, CAS, Scan, Txn, Backup)"]
-    KV -->|Propose / ReadIndex| Raft["Raft Event Loop (Single Goroutine)"]
+    KV -->|Propose / ReadIndex / Membership| Raft["Raft Event Loop (Single Goroutine)"]
     Raft -->|ApplyMsg| Apply["Apply Worker -> kv.Store -> storage.Engine (Memory | LSM)"]
     Raft -->|WALStorage| WAL["Raft CRC32C WAL + Atomic Snapshots + Resumable Staging"]
     Raft <-->|gRPC RaftService / SimNet| Peers["Peer Nodes (AppendEntries, RequestVote, PreVote, InstallSnapshot, TimeoutNow)"]
     AdminHTTP["Admin HTTP :9001 (/healthz, /readyz, /metrics, /admin/certs, /admin/reload, /debug/pprof)"] --> KV
 ```
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md), [docs/STORAGE_ENGINE.md](./docs/STORAGE_ENGINE.md), [docs/TRANSACTIONS.md](./docs/TRANSACTIONS.md), [docs/SNAPSHOT_TRANSFER.md](./docs/SNAPSHOT_TRANSFER.md), [docs/SECURITY.md](./docs/SECURITY.md), and [docs/OPERATIONS.md](./docs/OPERATIONS.md).
+| Package | Primary Responsibility |
+|---|---|
+| `internal/raft` | Single-goroutine Raft state machine, elections, replication, ReadIndex, membership, log compaction |
+| `internal/wal` | Segmented consensus WAL (`HardState`, entries, snapshot markers), CRC32C, torn-tail truncation |
+| `internal/snapshot` | Atomic snapshots (`.tmp -> fsync -> rename -> dir fsync`) and persistent resumable `StagingStore` |
+| `internal/storage` | `Engine` abstraction: `MemoryEngine` (COW B-tree) and disk-backed `LSMEngine` (Memtable/WAL/SSTables/Bloom) |
+| `internal/kv` | Replicated KV state machine, `(client_id, seq)` dedup table, deterministic session expiry, atomic `Txn` |
+| `internal/server` | gRPC `KVService`/`AdminService`, `NodeRuntime`, `applyWorker`, HTTP admin & readiness gates |
+| `internal/security` | TLS 1.3 mTLS `CertReloader`, YAML RBAC `TokenStore`, rate/concurrency limiters, audit logger |
+| `internal/transport` & `internal/clock` | Peer gRPC transport (`4/8 MiB` HTTP/2 windows, progress-watched streaming) + `SimNet` / `FakeClock` |
+| `pkg/client`, `cmd/raftkv`, `cmd/raftkv-bench` | Retry-safe leader-discovering Go client, Cobra CLI, HdrHistogram multi-workload load generator |
+
+Detailed component diagrams plus write, ReadIndex read, and node crash-recovery sequence flows live in [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
 ---
 
-## Quick Start
+## Prerequisites & Local Setup
 
-### 1. Run End-to-End Failover Demo (`make demo`)
+- **OS:** Linux, macOS, or **Windows 11 with WSL2 (Ubuntu)**
+- **Go:** `1.27.5` or later stable release (`CGO_ENABLED=0` compatible; `-race` requires standard toolchain support)
+- **Optional tooling:** `golangci-lint`, `gofumpt`, `goimports`, `govulncheck`, `buf`, `docker`, `kubectl`, `helm`
 
-Requires Go (`1.27.5+`) on Linux, macOS, or Windows WSL2 Ubuntu:
+```bash
+git clone https://github.com/roohi147/raftkv.git
+cd raftkv
+
+# Format/lint, build ./bin/{raftkv-server,raftkv,raftkv-bench}, and run full race-enabled tests
+make lint
+make build
+go test -race ./...
+```
+
+---
+
+## Running a Three-Node Cluster
+
+### Option A: Automated Failover Demo (`make demo`)
+
+Builds binaries, launches a 3-node local cluster, writes 1,000 deterministic keys, kills the leader with `SIGKILL`, waits for automatic failover, reads back all 1,000 keys linearly, restarts the failed node, verifies catch-up, and cleans up all processes:
 
 ```bash
 make demo
 ```
 
-### 2. Docker Compose (Local Multi-Container Simulation)
+### Option B: Manual Three-Terminal Local Cluster (`--insecure-dev`)
+
+Run each node in its own terminal (using `--storage-engine=lsm` or `memory`):
 
 ```bash
-docker compose -f deploy/compose/docker-compose.3node.yml up --build -d
-# Client gRPC ports: localhost:8001..8003 | Prometheus: :9090 | Grafana: :3000
+# Terminal 1 (n1)
+./bin/raftkv-server --node-id=n1 --raft-addr=127.0.0.1:7001 --client-addr=127.0.0.1:8001 --admin-addr=127.0.0.1:9001 \
+  --peers=n1=127.0.0.1:7001,n2=127.0.0.1:7002,n3=127.0.0.1:7003 \
+  --client-peers=n1=127.0.0.1:8001,n2=127.0.0.1:8002,n3=127.0.0.1:8003 \
+  --data-dir=/tmp/raftkv/n1 --bootstrap --storage-engine=lsm --insecure-dev
+
+# Terminal 2 (n2)
+./bin/raftkv-server --node-id=n2 --raft-addr=127.0.0.1:7002 --client-addr=127.0.0.1:8002 --admin-addr=127.0.0.1:9002 \
+  --peers=n1=127.0.0.1:7001,n2=127.0.0.1:7002,n3=127.0.0.1:7003 \
+  --client-peers=n1=127.0.0.1:8001,n2=127.0.0.1:8002,n3=127.0.0.1:8003 \
+  --data-dir=/tmp/raftkv/n2 --bootstrap --storage-engine=lsm --insecure-dev
+
+# Terminal 3 (n3)
+./bin/raftkv-server --node-id=n3 --raft-addr=127.0.0.1:7003 --client-addr=127.0.0.1:8003 --admin-addr=127.0.0.1:9003 \
+  --peers=n1=127.0.0.1:7001,n2=127.0.0.1:7002,n3=127.0.0.1:7003 \
+  --client-peers=n1=127.0.0.1:8001,n2=127.0.0.1:8002,n3=127.0.0.1:8003 \
+  --data-dir=/tmp/raftkv/n3 --bootstrap --storage-engine=lsm --insecure-dev
 ```
 
-### 3. Kubernetes / Helm
+### CLI Examples (`./bin/raftkv`)
 
 ```bash
-# Customize secrets from deploy/k8s/secret-example.yaml, then apply:
-kubectl apply -k deploy/k8s
-# Or deploy via Helm:
-helm upgrade --install raftkv deploy/helm/raftkv -n raftkv --create-namespace
-```
+ADDRS=127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003
 
-### 4. CLI Examples (`bin/raftkv`)
-
-```bash
-make build
-
-# Development mode (--insecure-dev) against local or Docker Compose cluster
-./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev put acct:1 "100"
-./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev get acct:1
-./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev scan-prefix acct: --limit 50 --consistent-snapshot
-./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev txn --if acct:1=100 --put acct:1=70 --put acct:2=130
-./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --admin-addr 127.0.0.1:9001 --insecure-dev storage-stats
-./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --admin-addr 127.0.0.1:9001 --insecure-dev replication-status
-./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --admin-addr 127.0.0.1:9001 --insecure-dev health
-./bin/raftkv --addrs 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 --insecure-dev backup -o cluster.snap
+./bin/raftkv --addrs "$ADDRS" --insecure-dev put acct:1 "100"
+./bin/raftkv --addrs "$ADDRS" --insecure-dev get acct:1
+./bin/raftkv --addrs "$ADDRS" --insecure-dev scan-prefix acct: --limit 50 --consistent-snapshot
+./bin/raftkv --addrs "$ADDRS" --insecure-dev txn --if acct:1=100 --put acct:1=70 --put acct:2=130
+./bin/raftkv --addrs "$ADDRS" --admin-addr 127.0.0.1:9001 --insecure-dev storage-stats
+./bin/raftkv --addrs "$ADDRS" --admin-addr 127.0.0.1:9001 --insecure-dev replication-status
+./bin/raftkv --addrs "$ADDRS" --admin-addr 127.0.0.1:9001 --insecure-dev health
+./bin/raftkv --addrs "$ADDRS" --insecure-dev backup -o cluster.snap
 ./bin/raftkv verify-backup -f cluster.snap
 ```
 
@@ -98,7 +137,7 @@ Precedence: **CLI flags > environment variables (`RAFTKV_*`) > YAML file (`--con
 | `storage_engine` | `memory` | `memory` (COW B-tree) or `lsm` (disk-backed LSM-tree) |
 | `lsm_memtable_bytes` / `lsm_compaction_trigger` | `4MiB` / `4` | Active memtable rotation threshold and L0 SSTable compaction trigger |
 | `lsm_bloom_fp_rate` / `lsm_sync_wal` | `0.01` / `true` | Bloom filter false-positive target and LSM WAL fsync |
-| `heartbeat_interval` / `election_timeout_min..max` | `50ms` / `300ms..600ms` | Election timeout must be ≥ `5× heartbeat_interval` |
+| `heartbeat_interval` / `election_timeout_min..max` | `50ms` / `300ms..600ms` | Election timeout must be >= `5x heartbeat_interval` |
 | `snapshot_threshold` / `snapshot_retain` | `10000` / `2` | Auto-snapshot interval and retained snapshot count |
 | `wal_segment_size` / `fsync` | `64MiB` / `always` | WAL segment size and `always` vs `batch` (2 ms delay) policy |
 | `max_append_entries` / `max_append_bytes` | `512` / `1MiB` | Replication batch caps (always sends >= 1 entry) |
@@ -110,50 +149,92 @@ Precedence: **CLI flags > environment variables (`RAFTKV_*`) > YAML file (`--con
 
 ---
 
+## Deployment Readiness
+
+Deployment artifacts are organized across [deploy/docker](./deploy/docker), [deploy/compose](./deploy/compose), [deploy/k8s](./deploy/k8s), [deploy/helm/raftkv](./deploy/helm/raftkv), [deploy/prometheus](./deploy/prometheus), and [deploy/grafana](./deploy/grafana). Verification status in this cycle:
+
+1. **Tested Live (Local Multi-Process):**
+   - `make demo` (3-node binary cluster, 1,000 keys, `SIGKILL` failover, rejoin catch-up).
+   - `test/linearizability` (real child processes, `SIGKILL`, TCP partition & delay proxy, snapshots, Porcupine model checks).
+   - `scripts/bench-v2.sh` (3-node & 5-node local clusters, `/readyz` checks, `/metrics` scraping, restart recovery).
+2. **Statically Validated:**
+   - 18 YAML manifests (`deploy/compose/*.yml`, `deploy/k8s/*.yaml`, `deploy/prometheus/*.yml`, `deploy/grafana/provisioning/**/*.yml`, `deploy/helm/raftkv/Chart.yaml`, `values.yaml`) parsed via PyYAML `safe_load_all`.
+   - `deploy/grafana/dashboard.json` (11 panels) parsed as valid JSON; `deploy/k8s/configmap.yaml` keys verified against `internal/config/config.go` struct tags.
+3. **Not Yet Executed in a Live Orchestrator:**
+   - `docker`, `kubectl`, and `helm` are not installed on this WSL2 host, so live multi-container Docker Compose chaos (`scripts/chaos-docker.sh`) and live Kubernetes StatefulSet/Helm scheduling remain unexecuted here. Run on a Docker/Kubernetes host via:
+
+```bash
+# Docker Compose (local multi-container stack + Prometheus :9090 + Grafana :3000)
+docker compose -f deploy/compose/docker-compose.3node.yml up --build -d
+
+# Kubernetes (populate mTLS & RBAC secrets from deploy/k8s/secret-example.yaml first)
+kubectl apply -k deploy/k8s
+
+# Helm
+helm upgrade --install raftkv deploy/helm/raftkv -n raftkv --create-namespace
+```
+
+---
+
 ## Benchmarks & Profiling
 
-All benchmarks ran on localhost loopback TCP in WSL2 Ubuntu (Intel Core i7-1165G7, 8 GB RAM, 477 GB NVMe SSD). Full methodology, 24-cell matrix, 64 MiB before/after snapshot results, Memory vs LSM comparison, compaction under load, recovery durations, and raw files live in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md), [docs/bench/](./docs/bench/), and [docs/benchmark-results/](./docs/benchmark-results/).
+All benchmarks ran on **one machine** (Windows 11 + WSL2 Ubuntu `6.6.87.2-microsoft-standard-WSL2`, Intel Core i7-1165G7 @ 2.80 GHz, 8 GB RAM, 477 GB NVMe SSD, Go `1.27.5`) over localhost `127.0.0.1` loopback TCP with `--fsync=always`. Raw files live in [docs/benchmark-results/](./docs/benchmark-results/) and [docs/bench/](./docs/bench/), with full charts and methodology in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md). Because nodes share loopback and WSL2 virtualized `tmpfs`/`ext4`, treat these numbers as relative comparisons rather than multi-AZ production guarantees.
 
-### RaftKV 2.0 MemoryEngine vs. LSMEngine (3-Node, 12 Clients, `fsync=always`, 3-Run Median)
+### 3-Node MemoryEngine vs. LSMEngine (12 Clients, `fsync=always`, 3-Run Median)
 
 | Workload | Memory Median (ops/s) | Memory p50 / p99 (ms) | LSM Median (ops/s) | LSM p50 / p99 (ms) |
 |---|---:|---:|---:|---:|
-| Random Write | 5,849.6 | 1.82 / 5.36 | 4,708.3 | 2.06 / 9.98 |
-| Sequential Write | 6,977.9 | 1.57 / 4.12 | 5,997.1 | 1.78 / 5.81 |
-| Random Read (`ReadIndex`) | 10,246.2 | 1.12 / 3.95 | 9,765.3 | 1.11 / 3.54 |
-| Sequential Read (`ReadIndex`) | 10,314.6 | 1.10 / 2.74 | 9,609.5 | 1.14 / 3.27 |
-| Mixed 50/50 | 8,746.5 | 1.25 / 3.26 | 7,260.2 | 1.44 / 4.79 |
-| Range Scan (`limit=50`) | 8,402.2 | 1.30 / 3.87 | 2,331.3 | 4.78 / 12.70 |
-| Prefix Scan (`limit=50`) | 8,063.0 | 1.30 / 4.43 | 2,921.9 | 3.91 / 9.41 |
-| Atomic 3-Key Txn | 5,030.1 | 2.08 / 7.22 | 5,534.2 | 1.97 / 5.84 |
+| Random Write | 7,852.7 | 1.43 / 3.57 | 6,754.8 | 1.65 / 4.20 |
+| Sequential Write | 7,760.9 | 1.45 / 3.46 | 6,807.2 | 1.64 / 4.45 |
+| Random Read (`ReadIndex`) | 11,022.7 | 1.05 / 2.38 | 9,949.1 | 1.15 / 2.80 |
+| Sequential Read (`ReadIndex`) | 10,791.5 | 1.07 / 2.47 | 10,006.5 | 1.14 / 2.75 |
+| Mixed 50/50 | 9,535.8 | 1.18 / 2.85 | 8,195.8 | 1.31 / 3.83 |
+| Range Scan (`limit=50`) | 9,334.4 | 1.19 / 3.16 | 2,756.3 | 4.02 / 10.83 |
+| Prefix Scan (`limit=50`) | 9,373.1 | 1.20 / 3.16 | 2,665.8 | 4.18 / 10.94 |
+| Atomic 3-Key Txn | 7,225.6 | 1.56 / 3.99 | 6,405.3 | 1.74 / 4.74 |
 
-- **Compaction Under Load (`64 KiB` memtable, `trigger=2`):** `4,444.6 ops/s` (`p50=2.32 ms`, `0 errors`) while executing `260` L0->L1 compactions.
-- **Lock-Free Snapshot Capture:** `205.5 ns/op` (`136 B/op`) vs. `3,689,531 ns/op` synchronous encode at 5,000 keys; cold 3-node recovery: `556 ms` (`memory`) / `644 ms` (`lsm`).
-- **Event-Loop Batching (`Phase 11`) & Async Snapshots (`fix/robustness`):** Coalescing queued proposals lifted 16-client `batch` writes **+294.8%** vs. earlier unbatched code (`371.8 -> 1,467.9 ops/s`); moving `SaveSnapshot` off the Raft loop lifted 64 MiB large-state writes **+66.0%** (`102.4 -> 170.0 ops/s`) and cut median p99.9 latency **-47.4%** (`5,959.68 -> 3,137.53 ms`).
-
----
-
-## Testing Strategy
-
-- **Unit & Fault-Injected Raft Simulation (`internal/raft`, `internal/storage`, `internal/snapshot`, `internal/wal`, `internal/kv`, `internal/security`, `internal/server`):** All tests run under `-race` with `goleak.VerifyTestMain`, `FakeClock`, `SimNet`, seeded fault injection (`RAFTKV_SEED`), and crash-point simulation.
-- **Linearizability Verification (`test/linearizability`):** Real multi-process clusters with `SIGKILL`, TCP partition & latency proxy, snapshot compaction, uncertain timeout modeling, and Porcupine checking for both single-key (`Put`/`Get`/`Delete`/`CAS`, 20 chaos runs × 1,080 ops verified) and multi-key (`Put`/`Delete`/`Scan`/`ScanPrefix`/conditional `Txn`) workloads.
-- **Native Fuzzing:** 9 fuzz targets covering WAL records, snapshot headers, staging metadata, SSTable blocks, sparse indexes, Bloom filters, manifests, protobuf commands, and scan tokens.
+- **Compaction Under Load (`64 KiB` memtable, trigger=2, 5 s):** `5,462.2 ops/s`, `0` errors, `324` L0->L1 compactions keeping LSM disk footprint at `231,213 B`.
+- **Snapshot Capture & Cold Recovery:** `215.2 ns/op` (`224 B/op`) for lock-free `CaptureImmutableSnapshot` vs `800,989 ns/op` (`1,272,333 B/op`) synchronous encoding (`BenchmarkCaptureImmutableVsFullEncode`); cold 3-node recovery to `/readyz` measured `869 ms` (`memory`) / `632 ms` (`lsm`).
+- **Reproduce locally:** `OUT_WORKLOADS=docs/benchmark-results/workloads.txt OUT_OPS=docs/benchmark-results/compaction_snap_recovery.txt bash scripts/bench-v2.sh`
 
 ---
 
-## Known Limitations
+## Testing Strategy & Release Verification
 
-- **Single Raft group (no sharding / Multi-Raft):** Writes scale up to a single consensus group's leader capacity rather than partitioning key ranges across multiple Raft groups; cross-shard distributed transactions (2PC across shards) are not implemented.
-- **No leader leases or follower reads:** Linearizable reads always verify leadership via a `ReadIndex` heartbeat quorum round.
-- **Bounded single-entry transaction size:** Atomic `Txn` requests are capped (`max_txn_conditions=64`, `max_txn_ops=64`) to fit within one replicated Raft entry.
-- **Same-machine benchmark environment:** All reported measurements ran on one host (WSL2 loopback TCP); real multi-AZ network RTT and dedicated hardware NVMe `fsync` latencies will differ.
-- **Single-host Docker Compose & environment-dependent cluster deployment:** `deploy/compose` containers share one host machine; cross-machine fault isolation requires multi-node Kubernetes (`deploy/k8s` or `deploy/helm/raftkv`) with `podAntiAffinity`. Where `docker`, `kubectl`, and `helm` are not installed on the build host, deployment manifests are verified via YAML/JSON/config validation rather than live cluster deployment.
+- **All 18 Go packages with tests pass under `-race` and `goleak.VerifyTestMain`**, alongside `make lint` (`gofumpt`, `golangci-lint`, `go vet`), `make build`, `govulncheck ./...` (`No vulnerabilities found`), and `make demo`.
+- **Stress & Fault Injection:** `internal/raft` `-race -count=20` and `test/integration` `-race -count=3` passed; `test/linearizability` passed 20-run `-long-chaos` (21,600 single-key ops across `SIGKILL`, partitions, and snapshots) plus extended multi-key `Scan`/conditional `Txn`/delay/partition checks.
+- **Native Fuzzing:** 9 fuzz targets across WAL records, snapshot headers, staging metadata, SSTable blocks, sparse indexes, Bloom filters, manifests, commands, and scan tokens.
 
-## Future Work
+---
 
-- Multi-Raft horizontal range sharding with range splitting/merging and cross-shard distributed transactions
-- Clock-bounded leader leases and safe follower reads
-- Vectorized/pipelined SSTable block caches for high-throughput LSM range scans
+## Troubleshooting
+
+1. **Slow disk `fsync` or flaky tight timeouts on Windows WSL2 `/mnt/d`:** Windows drvfs/9p (`fsync` on `/mnt/*`) is much slower than native WSL2 Linux ext4. Put `--data-dir` on `/tmp` or `/var/tmp` inside WSL2 when running local clusters or benchmarks.
+2. **Client receives `FAILED_PRECONDITION` / cannot follow redirect in Docker Compose:** Set `--client-peers` to client-reachable `host:port` mappings (e.g. `n1=127.0.0.1:8001,n2=127.0.0.1:8002,n3=127.0.0.1:8003`). `pkg/client` also falls back to configured seed addresses if a hinted hostname is unresolvable.
+3. **Permission denied on `/var/lib/raftkv/data` after upgrading an older Docker volume:** Earlier images lacked `/var/lib/raftkv/data` owned by `65532:65532` (`nonroot`). Reset old named volumes cleanly with `docker compose -f deploy/compose/docker-compose.3node.yml down -v`.
+4. **TLS handshake failure when running locally without certs:** TLS 1.3 mTLS is enabled by default. Pass `--insecure-dev` on both `raftkv-server` and `raftkv` for unencrypted local development, or generate local CA/node/client certs with `scripts/gen-certs.sh`.
+5. **Startup validation error on election timeout:** `internal/config` enforces `election_timeout_min >= 5 * heartbeat_interval` and `election_timeout_max >= election_timeout_min`.
+6. **Adding a new node (`n4`) fails to join:** Start `n4` with an empty `--data-dir` and **`--bootstrap=false`** (never `--bootstrap` when joining an existing cluster), then run `raftkv add-node n4 <raft_addr> --learner` followed by promotion.
+
+---
+
+## Known Limitations & Future Work
+
+- **Known limitations:** Single Raft group (no horizontal range sharding / Multi-Raft); no leader leases or follower reads (`ReadIndex` always checks quorum); bounded single-entry `Txn` limits (`64` conditions, `64` ops); same-machine WSL2 benchmark environment; Docker/Kubernetes orchestrators verified statically only when container CLIs are absent.
+- **Future work:** Multi-Raft sharding + 2PC across shards, clock-bounded leader leases, follower reads, and vectorized SSTable block caching.
+
+---
+
+## Documentation Index
+
+- [docs/PORTFOLIO_OVERVIEW.md](./docs/PORTFOLIO_OVERVIEW.md) — Executive summary, verified metrics, and deployment readiness
+- [docs/ENGINEERING_CASE_STUDIES.md](./docs/ENGINEERING_CASE_STUDIES.md) — Deep dives into real hardening bugs, root causes, and regression tests
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Component architecture, write path, `ReadIndex` read path, and crash-recovery flow
+- [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) — Charts, full workload matrices, profiling optimization, and raw telemetry caveats
+- [docs/POSTMORTEMS.md](./docs/POSTMORTEMS.md) — Robustness incident postmortems (large batches, slow snapshots, event-loop blocking)
+- [docs/STORAGE_ENGINE.md](./docs/STORAGE_ENGINE.md) · [docs/WAL_FORMAT.md](./docs/WAL_FORMAT.md) · [docs/TRANSACTIONS.md](./docs/TRANSACTIONS.md) · [docs/SNAPSHOT_TRANSFER.md](./docs/SNAPSHOT_TRANSFER.md)
+- [docs/SECURITY.md](./docs/SECURITY.md) · [docs/OPERATIONS.md](./docs/OPERATIONS.md) · [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md) · [docs/INTERVIEW_PREP.md](./docs/INTERVIEW_PREP.md)
+- [RESUME_BULLETS.md](./RESUME_BULLETS.md) · [CHANGELOG.md](./CHANGELOG.md) · [PROGRESS.md](./PROGRESS.md)
 
 ## References
 

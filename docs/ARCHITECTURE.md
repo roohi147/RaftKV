@@ -16,32 +16,51 @@ Each node consists of four primary layers:
 
 ```mermaid
 flowchart TB
-    Client["Client / CLI (pkg/client, raftkv)"] -->|gRPC + mTLS + Bearer Token| Server
+    Client["Client API & CLI (pkg/client, cmd/raftkv)"] -->|gRPC TLS 1.3 + RBAC| Server
 
     subgraph Node["RaftKV Node (raftkv-server)"]
-        Server["gRPC Server, RBAC & Rate Limiters (internal/server, internal/security)"]
-        AdminHTTP["HTTP Admin (:9001): /metrics, /healthz, /readyz, /admin/certs, /admin/reload, /debug/pprof"]
+        Server["gRPC Interceptors + KVService + AdminService (internal/server, internal/security)"]
         KV["KV State Machine + Dedup + Atomic Txn (internal/kv)"]
-        Engine["storage.Engine: MemoryEngine (COW B-Tree) | LSMEngine (Memtable/WAL/SSTables/Bloom)"]
-        Raft["Raft Event Loop (internal/raft) — Single Goroutine"]
-        WAL["Raft Segmented WAL (internal/wal)"]
-        Snap["Atomic Snapshots + Resumable Staging (internal/snapshot)"]
-        Transport["Transport Interface (internal/transport)"]
-        Clock["Clock Interface (internal/clock)"]
+        Storage["storage.Engine: MemoryEngine (COW B-Tree) | LSMEngine (Memtable, WAL, SSTables, Bloom)"]
+        Snap["Snapshots, Log Compaction & Resumable Staging (internal/snapshot)"]
+        WAL["Consensus WAL + Persistent HardState (internal/wal)"]
+        Obs["Observability: Prometheus /metrics, /healthz, /readyz, /admin/*, /debug/pprof"]
 
-        Server -->|Propose / ReadIndex| Raft
-        Server -->|Read & Paginated Scan| KV
-        KV -->|ApplyBatch & O(1) Snapshot| Engine
-        Raft -->|Persist HardState & Entries| WAL
-        Raft -->|Create / Install Snapshot| Snap
-        Raft -->|Apply committed entries| KV
-        Raft <-->|Send / Recv RPCs & Staged Chunks| Transport
-        Clock -->|Election & Heartbeat ticks| Raft
-        Server --> AdminHTTP
+        subgraph Raft["Raft Event Loop — Single Goroutine (internal/raft)"]
+            Election["Leader Election + PreVote + CheckQuorum + TimeoutNow"]
+            Replication["Log Replication + Batching/Pipelining + ReadIndex"]
+            Membership["Single-Server Membership Changes (Learner -> Voter)"]
+        end
+
+        Transport["Transport + Clock (internal/transport, internal/clock)"]
+
+        Server -->|Propose / ReadIndex| Replication
+        Server -->|AddNode / RemoveNode / TransferLeadership| Membership
+        Server -->|Lookup & Paginated Scan| KV
+        KV -->|ApplyBatch & O(1) CaptureImmutableSnapshot| Storage
+        Raft -->|Persist Term, VotedFor, CommitIndex, Entries| WAL
+        Raft -->|Save / Compact / Install Snapshot| Snap
+        Raft -->|Committed ApplyMsg| KV
+        Raft <-->|AppendEntries, RequestVote, PreVote, InstallSnapshot, TimeoutNow| Transport
+        Server --> Obs
+        Storage --> Obs
+        Raft --> Obs
     end
 
-    Transport <-->|gRPC RaftService (or SimNet in tests)| Peers["Peer RaftKV Nodes"]
+    Transport <-->|gRPC RaftService or SimNet| Peers["Peer RaftKV Nodes"]
 ```
+
+### Component Responsibilities
+
+| Component / Package | Responsibility |
+|---|---|
+| `internal/server`, `internal/security` | Client/Admin gRPC APIs, TLS 1.3 mTLS (`CertReloader`), YAML RBAC tokens (`TokenStore`), rate/concurrency limits, audit logging, HTTP admin (`/healthz`, `/readyz`, `/metrics`, `/admin/certs`, `/admin/reload`, `/debug/pprof`). |
+| `internal/raft` | Deterministic single-goroutine consensus engine: elections, PreVote (§9.6), CheckQuorum (§4.2.3), replication with fast backtracking, ReadIndex (§6.4), `TimeoutNow` leadership transfer (§3.10), learner-to-voter config changes (§4.1), and log compaction coordination. |
+| `internal/wal` | Segmented CRC32C consensus log (`HardState`, log entries, snapshot markers), torn-tail crash recovery, mid-log corruption refusal, `always` / `batch` fsync policies, and conflict/snapshot truncation. |
+| `internal/kv`, `internal/storage` | Deterministic state machine (`Put`, `Get`, `Delete`, `CAS`, `[start, end)` `Scan`, `ScanPrefix`, single-entry atomic `Txn`, `(client_id, seq)` dedup) backed by either `MemoryEngine` (COW B-tree) or `LSMEngine` (Memtable + storage WAL + SSTables + sparse index + Bloom filter + L0->L1 compaction). |
+| `internal/snapshot` | Atomic file snapshots (`.tmp -> fsync -> rename -> dir fsync`) and `StagingStore` for CRC32C-verified resumable `InstallSnapshot` chunk reception. |
+| `internal/transport`, `internal/clock` | `GRPCTransport` (HTTP/2 windows, progress-watched snapshot streaming) alongside deterministic `SimNet` + `FakeClock` for fault-injected tests. |
+| `internal/metrics` | Per-node Prometheus collectors (`raftkv_*`) covering consensus terms/lags, AppendEntries failures, snapshot transfers, LSM compaction, Bloom hits/misses, and security denials. |
 
 ---
 
@@ -101,7 +120,37 @@ sequenceDiagram
 
 ---
 
-## 5. Concurrency & Determinism Model
+## 5. Node Recovery & Catch-Up Path
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Boot as raftkv-server Startup
+    participant Snap as snapshot.Store
+    participant WAL as consensus wal.WAL
+    participant LSM as kv.Store / storage.Engine
+    participant Raft as Raft Event Loop
+    participant Leader as Cluster Leader
+
+    Boot->>Snap: LoadLatest valid CRC32C snapshot (falls back to older if corrupt)
+    Boot->>LSM: Restore snapshot KV state, dedup table, and membership
+    Boot->>WAL: Recover HardState + entries after snapshot index (truncate torn tail only)
+    Boot->>Raft: Initialize term, votedFor, commitIndex, log, baseMembers
+    Raft->>LSM: applyLoop replays committed entries up to commitIndex
+    LSM->>LSM: Skip ApplyBatch if CommandIndex <= PersistedApplied() (idempotent LSMEngine recovery)
+    Boot->>Boot: /readyz turns 200 OK once leader known and appliedIdx >= startupCommitIdx
+    Leader->>Raft: AppendEntries (fast backtracking) or resumable InstallSnapshot chunks
+    Raft->>LSM: Apply newly committed tail or atomic snapshot replacement
+```
+
+### How Crash Safety & Idempotency Work Together
+1. **Snapshot boundary:** Snapshots are written atomically via `.tmp -> fsync -> rename -> dir fsync` (`internal/snapshot`). Corrupt newest snapshots automatically fall back to older valid snapshots while corrupt mid-log consensus WAL records fail startup loudly instead of silently losing committed history.
+2. **Dual-WAL separation (`LSMEngine`):** Raft's `wal/` owns cluster consensus history and `HardState`, whereas `engine/wal/` owns unflushed LSM memtable writes. On startup, `LSMEngine` replays its storage WAL up to the latest committed `MANIFEST` sequence (`PersistedApplied()`), and `NodeRuntime.handleApplyMsg` skips entries with `CommandIndex <= persistedIdx` so non-idempotent re-execution never happens.
+3. **Catch-up after extended downtime:** If a restarting node's logs lag behind the leader's compacted prefix (`nextIndex <= snapshotIndex`), or repeated unconfirmed probes time out at `snapshotIndex`, the leader streams chunks via `GetSnapshotTransferStatus` + `InstallSnapshot` (`StagingStore`) and replaces follower state atomically.
+
+---
+
+## 6. Concurrency & Determinism Model
 
 - **No shared-memory mutexes around Raft state:** Only the Raft event-loop goroutine reads or mutates `currentTerm`, `votedFor`, `log`, `commitIndex`, `lastApplied`, `nextIndex`, `matchIndex`, and membership state. External callers send requests on typed channels and await per-request response channels.
 - **Offloaded I/O:** Both outbound peer RPCs (`rpcWg`) and large snapshot persistence (`SaveSnapshot` for both local compaction and received `InstallSnapshot`) execute on background goroutines and report completion via `rpcRespCh`, so heartbeats, elections, and replication continue uninterrupted during slow disk flushes.

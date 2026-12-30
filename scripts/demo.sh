@@ -60,12 +60,18 @@ for i in 1 2 3; do
   start_node "${i}"
 done
 
+READY=0
 for _ in $(seq 1 60); do
   if curl -fsS http://127.0.0.1:19201/readyz >/dev/null 2>&1; then
+    READY=1
     break
   fi
   sleep 0.1
 done
+if [ "${READY}" -ne 1 ]; then
+  printf "${RED}[FAIL]${NC} Initial cluster failed readiness check!\n"
+  exit 1
+fi
 
 STATUS_JSON="$(./bin/raftkv --addrs="${ADDRS}" --insecure-dev --json status)"
 LEADER_ID="$(printf '%s' "${STATUS_JSON}" | sed -n 's/.*"leader_id": "\([^"]*\)".*/\1/p')"
@@ -142,23 +148,35 @@ ok "All 1,000 keys verified intact after leader crash!"
 
 log "7/7 Restarting old crashed node ${LEADER_ID} and verifying log/snapshot catch-up..."
 start_node "${LEADER_NUM}"
+REJOIN_READY=0
 for _ in $(seq 1 60); do
   if curl -fsS "http://127.0.0.1:1920${LEADER_NUM}/readyz" >/dev/null 2>&1; then
+    REJOIN_READY=1
     break
   fi
   sleep 0.1
 done
+if [ "${REJOIN_READY}" -ne 1 ]; then
+  printf "${RED}[FAIL]${NC} Restarted node ${LEADER_ID} failed readiness check!\n"
+  exit 1
+fi
 
 LEADER_APPLIED="$(./bin/raftkv --addrs="127.0.0.1:1820${NEW_LEADER#n}" --insecure-dev --json status | sed -n 's/.*"applied_index": \([0-9]*\).*/\1/p')"
 REJOINED_APPLIED="0"
+CAUGHT_UP=0
 for _ in $(seq 1 60); do
   REJOINED_JSON="$(./bin/raftkv --addrs="127.0.0.1:1820${LEADER_NUM}" --insecure-dev --json status 2>/dev/null || true)"
   REJOINED_APPLIED="$(printf '%s' "${REJOINED_JSON}" | sed -n 's/.*"applied_index": \([0-9]*\).*/\1/p')"
   if [ -n "${REJOINED_APPLIED}" ] && [ "${REJOINED_APPLIED}" -ge "${LEADER_APPLIED}" ]; then
+    CAUGHT_UP=1
     break
   fi
   sleep 0.1
 done
+if [ "${CAUGHT_UP}" -ne 1 ]; then
+  printf "${RED}[FAIL]${NC} Node ${LEADER_ID} did not catch up (applied_index=${REJOINED_APPLIED:-0}, leader_applied=${LEADER_APPLIED})!\n"
+  exit 1
+fi
 ok "Node ${LEADER_ID} rejoined and caught up (applied_index=${REJOINED_APPLIED}, leader_applied=${LEADER_APPLIED})!"
 echo ""
-ok "Demo completed cleanly with 0 data loss and automatic failover."
+printf "${GREEN}[PASS]${NC} Demo completed cleanly with 0 data loss and automatic failover.\n"
