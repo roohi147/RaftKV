@@ -8,6 +8,10 @@
 
 > See [docs/ENGINEERING_CASE_STUDIES.md](./docs/ENGINEERING_CASE_STUDIES.md) for deep-dives into production-hardening bugs fixed during verification.
 
+![Terminal recording: a 3-node cluster loses its leader, elects a new one, keeps all 100 keys, and the old node catches up](./docs/images/leader-failure-demo.gif)
+
+*A real run of `demos/leader-failure/run-all.sh`, with pauses added for readability: the leader is killed with `SIGKILL`, a new leader is elected, all committed keys are still readable, and the old node rejoins and catches up.*
+
 ---
 
 ## Features
