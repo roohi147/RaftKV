@@ -1064,6 +1064,10 @@ func (rt *NodeRuntime) handleApplyMsg(msg raft.ApplyMsg) {
 				default:
 					rt.logger.Warn("server: periodic raft snapshot failed", "index", snapIdx, "err", err)
 				}
+				return
+			}
+			if rt.metricsReg != nil {
+				rt.metricsReg.SetSnapshotSize(int64(len(body)))
 			}
 		}()
 	}
