@@ -83,7 +83,7 @@ make demo
 # Or run the modular step-by-step demonstration:
 bash demos/leader-failure/run-all.sh
 ```
-See [docs/DEMO_GUIDE.md](./docs/DEMO_GUIDE.md) and [docs/DEMO_RECORDING_SCRIPT.md](./docs/DEMO_RECORDING_SCRIPT.md).
+See [docs/DEMO_GUIDE.md](./docs/DEMO_GUIDE.md).
 
 ### Option B: Manual Three-Terminal Local Cluster (`--insecure-dev`)
 
@@ -182,24 +182,24 @@ helm upgrade --install raftkv deploy/helm/raftkv -n raftkv --create-namespace
 
 ## Benchmarks & Profiling
 
-All benchmarks ran on **one machine** (Windows 11 + WSL2 Ubuntu `6.6.87.2-microsoft-standard-WSL2`, Intel Core i7-1165G7 @ 2.80 GHz, 8 GB RAM, 477 GB NVMe SSD, Go `1.27.5`) over localhost `127.0.0.1` loopback TCP with `--fsync=always`. Raw files live in [docs/benchmark-results/](./docs/benchmark-results/) and [docs/bench/](./docs/bench/), with full charts and methodology in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md). Because nodes share loopback and WSL2 virtualized `tmpfs`/`ext4`, treat these numbers as relative comparisons rather than multi-AZ production guarantees.
+All benchmarks ran on **one machine** (Windows 11 + WSL2 Ubuntu `6.6.87.2-microsoft-standard-WSL2`, Intel Core i7-1165G7 @ 2.80 GHz, 8 GB RAM, 477 GB NVMe SSD, Go `1.27.5`) over localhost `127.0.0.1` loopback TCP with `--fsync=always` on real `ext4` storage (`/var/tmp` mounted on `/dev/sdd`). Raw files live in [docs/benchmark-results/](./docs/benchmark-results/), with historical matrices and caveats in [docs/BENCHMARKS.md](./docs/BENCHMARKS.md). Treat these numbers as relative single-host comparisons rather than multi-AZ production guarantees.
 
-### 3-Node MemoryEngine vs. LSMEngine (12 Clients, `fsync=always`, 3-Run Median)
+### 3-Node MemoryEngine vs. LSMEngine (12 Clients, `fsync=always`, `/var/tmp` `ext4`, 3-Run Median)
 
 | Workload | Memory Median (ops/s) | Memory p50 / p99 (ms) | LSM Median (ops/s) | LSM p50 / p99 (ms) |
 |---|---:|---:|---:|---:|
-| Random Write | 7,852.7 | 1.43 / 3.57 | 6,754.8 | 1.65 / 4.20 |
-| Sequential Write | 7,760.9 | 1.45 / 3.46 | 6,807.2 | 1.64 / 4.45 |
-| Random Read (`ReadIndex`) | 11,022.7 | 1.05 / 2.38 | 9,949.1 | 1.15 / 2.80 |
-| Sequential Read (`ReadIndex`) | 10,791.5 | 1.07 / 2.47 | 10,006.5 | 1.14 / 2.75 |
-| Mixed 50/50 | 9,535.8 | 1.18 / 2.85 | 8,195.8 | 1.31 / 3.83 |
-| Range Scan (`limit=50`) | 9,334.4 | 1.19 / 3.16 | 2,756.3 | 4.02 / 10.83 |
-| Prefix Scan (`limit=50`) | 9,373.1 | 1.20 / 3.16 | 2,665.8 | 4.18 / 10.94 |
-| Atomic 3-Key Txn | 7,225.6 | 1.56 / 3.99 | 6,405.3 | 1.74 / 4.74 |
+| Random Write | 505.0 | 24.08 / 37.76 | 138.3 | 81.28 / 127.87 |
+| Sequential Write | 518.1 | 22.78 / 34.69 | 142.0 | 77.50 / 171.52 |
+| Random Read (`ReadIndex`) | 6,740.3 | 1.63 / 4.52 | 4,814.7 | 2.31 / 5.89 |
+| Sequential Read (`ReadIndex`) | 6,914.3 | 1.64 / 3.94 | 5,314.3 | 2.11 / 5.65 |
+| Mixed 50/50 | 511.5 | 22.43 / 51.45 | 299.2 | 39.74 / 76.09 |
+| Range Scan (`limit=50`) | 5,697.0 | 1.89 / 6.15 | 2,261.6 | 4.67 / 14.56 |
+| Prefix Scan (`limit=50`) | 5,241.9 | 2.05 / 5.84 | 2,327.2 | 4.70 / 12.52 |
+| Atomic 3-Key Txn | 490.0 | 24.18 / 40.61 | 159.0 | 75.07 / 94.27 |
 
-- **Compaction Under Load (`64 KiB` memtable, trigger=2, 5 s):** `5,462.2 ops/s`, `0` errors, `324` L0->L1 compactions keeping LSM disk footprint at `231,213 B`.
-- **Snapshot Capture & Cold Recovery:** `215.2 ns/op` (`224 B/op`) for lock-free `CaptureImmutableSnapshot` vs `800,989 ns/op` (`1,272,333 B/op`) synchronous encoding (`BenchmarkCaptureImmutableVsFullEncode`); cold 3-node recovery to `/readyz` measured `869 ms` (`memory`) / `632 ms` (`lsm`).
-- **Reproduce locally:** `OUT_WORKLOADS=docs/benchmark-results/workloads.txt OUT_OPS=docs/benchmark-results/compaction_snap_recovery.txt bash scripts/bench-v2.sh`
+- **Compaction Under Load (`64 KiB` memtable, trigger=2, 5 s):** `155.2 ops/s`, `0` errors, `11` L0->L1 compactions (`io_write_kb = 46,004 KiB`), keeping LSM disk footprint at `278,873 B`.
+- **Snapshot Capture & Cold Recovery:** `568.4 ns/op` (`224 B/op`) for lock-free `CaptureImmutableSnapshot` vs `2,900,121 ns/op` (`1,272,332 B/op`) synchronous encoding (`BenchmarkCaptureImmutableVsFullEncode`); cold 3-node recovery to `/readyz` measured `689 ms` (`memory`) / `826 ms` (`lsm`).
+- **Reproduce locally on real disk:** `OUT_WORKLOADS=docs/benchmark-results/workloads.txt OUT_OPS=docs/benchmark-results/compaction_snap_recovery.txt bash scripts/bench-v2.sh`
 
 ---
 
@@ -237,9 +237,8 @@ All benchmarks ran on **one machine** (Windows 11 + WSL2 Ubuntu `6.6.87.2-micros
 - [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) — Charts, full workload matrices, profiling optimization, and raw telemetry caveats
 - [docs/POSTMORTEMS.md](./docs/POSTMORTEMS.md) — Robustness incident postmortems (large batches, slow snapshots, event-loop blocking)
 - [docs/STORAGE_ENGINE.md](./docs/STORAGE_ENGINE.md) · [docs/WAL_FORMAT.md](./docs/WAL_FORMAT.md) · [docs/TRANSACTIONS.md](./docs/TRANSACTIONS.md) · [docs/SNAPSHOT_TRANSFER.md](./docs/SNAPSHOT_TRANSFER.md)
-- [docs/SECURITY.md](./docs/SECURITY.md) · [docs/OPERATIONS.md](./docs/OPERATIONS.md) · [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md) · [docs/INTERVIEW_PREPARATION.md](./docs/INTERVIEW_PREPARATION.md) · [docs/INTERVIEW_PREP.md](./docs/INTERVIEW_PREP.md)
-- [docs/DEMO_GUIDE.md](./docs/DEMO_GUIDE.md) · [docs/FINAL_RELEASE_CHECKLIST.md](./docs/FINAL_RELEASE_CHECKLIST.md) · [docs/RELEASE_NOTES_v2.0.0.md](./docs/RELEASE_NOTES_v2.0.0.md)
-- [CHANGELOG.md](./CHANGELOG.md) · [PROGRESS.md](./PROGRESS.md)
+- [docs/SECURITY.md](./docs/SECURITY.md) · [docs/OPERATIONS.md](./docs/OPERATIONS.md) · [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md)
+- [docs/DEMO_GUIDE.md](./docs/DEMO_GUIDE.md) · [docs/RELEASE_NOTES_v2.0.0.md](./docs/RELEASE_NOTES_v2.0.0.md) · [CHANGELOG.md](./CHANGELOG.md)
 
 ## References
 

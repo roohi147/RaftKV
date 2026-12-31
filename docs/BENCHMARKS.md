@@ -9,7 +9,9 @@
 - **Raw Saved Outputs:** [docs/bench/](./bench/) (`matrix_run1.txt`, `matrix_run2.txt`, `matrix_run3.txt`, `large_state_before.txt`, `large_state_after.txt`, `scale_verification.txt`, `scale_250mb.txt`)
 
 > [!NOTE]
-> **Single-Machine Localhost Caveat:** All cluster nodes and client workers ran on the same physical machine over `127.0.0.1` loopback TCP. Network RTT is sub-millisecond (~0.05 ms vs. 0.5–2 ms across AZs), and WSL2 virtualized `tmpfs` / `ext4` `fsync()` behaves differently from bare-metal hardware NVMe `FUA` barriers. Same-machine throughput is therefore optimistic relative to multi-host deployments, though relative comparisons (3-node vs 5-node, read vs write, `always` vs `batch`, before vs after optimization) remain directly informative.
+> **Single-Machine Localhost & `/tmp` (`tmpfs`) vs `/var/tmp` (`ext4`) Caveat:** All cluster nodes and client workers ran on one physical machine over `127.0.0.1` loopback TCP.
+> - **Hardening Audit Re-Runs ([docs/benchmark-results/](./benchmark-results/))** used **`/var/tmp` (`ext4` on `/dev/sdd`)** via `scripts/bench-v2.sh` so `fsync=always` hits real filesystem barriers (`p50 ~24 ms` on `MemoryEngine`, `~81 ms` on dual-WAL `LSMEngine`).
+> - **Historical Phase 11 Matrix & Pre-Hardening 2.0 Workloads ([docs/bench/](./bench/))** used WSL2 `/tmp` (which mounts **`tmpfs` RAM**, where `fsync` skips physical disk barriers), except `large_state_before.txt`, `large_state_after.txt`, `scale_verification.txt`, and `scale_250mb.txt`, which ran on `/var/tmp`. Do not cite `/tmp` `tmpfs` throughput as disk-backed durability throughput, and do not extrapolate single-host WSL2 numbers to multi-AZ clusters.
 
 ---
 
@@ -95,99 +97,74 @@ Measured on `fix/robustness` with `16` concurrent clients, `1s` warmup + `3s` me
 
 1. **Read scaling vs. linearizable cost:** Read-heavy (`95r5w`) achieves medians of **5,330.3 ops/s** (128 B, p50 `2.18 ms`) and **7,621.9 ops/s** (4096 B, p50 `1.74 ms`) on 3 nodes with `fsync=always` because `ReadIndex` avoids disk writes completely, needing only a quorum heartbeat round and an applied-index fence.
 2. **Cluster size impact:** 3-node clusters outperform 5-node clusters across both `always` and `batch` workloads (quorum of 2 vs 3 RTTs and less local CPU/disk contention across 5 server processes on one host).
-3. **`fsync=always` vs `fsync=batch`:** Because Raft's single-goroutine event loop already batches concurrent client proposals in memory (`dispatchInbound`) and issues one sequential `WAL.AppendEntries` write per batch, `wal.SyncBatch` only ever has one writer in `batchCh` at a time. Consequently, `fsync=batch` behaves as a fixed **2 ms delayed-fsync timer** rather than multi-writer group commit. On fast virtualized NVMe/`tmpfs`, `fsync=always` outperforms `batch` across 128 B and read-heavy workloads (`2,084.3` vs `1,458.0` median ops/s on 3n 128 B writes; `5,330.3` vs `3,835.6` on 95% reads), while showing wider variance and lower median on 4 KB `100w` (`637.8` vs `1,258.0` on 3n; `367.8` vs `830.3` on 5n) due to unthrottled per-batch WAL sync bursts on loopback. Use `fsync=always` in normal deployments.
+3. **`fsync=always` vs `fsync=batch`:** Because Raft's single-goroutine event loop already batches concurrent client proposals in memory (`dispatchInbound`) and issues one sequential `WAL.AppendEntries` write per batch, `wal.SyncBatch` only ever has one writer in `batchCh` at a time. Consequently, `fsync=batch` behaves as a fixed **2 ms delayed-fsync timer** rather than multi-writer group commit. On memory-backed `/tmp` (`tmpfs`), `fsync=always` outperformed `batch` on 128 B writes (`2,084.3` vs `1,458.0` median ops/s on 3n); use `fsync=always` in normal deployments for strict per-commit durability.
 4. **Tail predictability & zero errors:** All 72 matrix runs (`0` errors across every cell) maintained sub-50 ms p99 latency on 3-node 128 B configurations, and 64 MiB large-state runs cut median p99.9 write spikes nearly in half (`5,959.68 -> 3,137.53 ms`).
 
 ---
 
-## RaftKV 2.0 Workloads: MemoryEngine vs LSMEngine, Scans, Transactions, Compaction & Recovery
+## RaftKV 2.0 Baseline Matrix (`/tmp` `tmpfs` Note)
 
-Measured via `scripts/bench-v2.sh` using `cmd/raftkv-bench` on `feat/raftkv-2.0` (`12` concurrent clients, `1s` warmup + `3s` measurement, `key-space=500`, `128 B` values, `fsync=always`, 3 runs per engine/workload). Raw outputs: [raftkv2_workloads.txt](./bench/raftkv2_workloads.txt) and [raftkv2_compaction_snap_recovery.txt](./bench/raftkv2_compaction_snap_recovery.txt).
-
-### 1. MemoryEngine vs LSMEngine (3-Node Cluster, 3-Run Median & Min–Max Range)
-
-| Workload | Memory Throughput Median (Min–Max ops/s) | Memory p50 / p99 (ms) | LSM Throughput Median (Min–Max ops/s) | LSM p50 / p99 (ms) |
-|---|---:|---:|---:|---:|
-| Random Write | 5,849.6 (1,221.3–8,992.2) | 1.82 / 5.36 | 4,708.3 (3,620.2–5,122.9) | 2.06 / 9.98 |
-| Sequential Write | 6,977.9 (2,195.7–8,399.8) | 1.57 / 4.12 | 5,997.1 (4,759.9–6,633.8) | 1.78 / 5.81 |
-| Random Read (`ReadIndex`) | 10,246.2 (7,052.7–10,588.4) | 1.12 / 3.95 | 9,765.3 (8,976.1–9,789.1) | 1.11 / 3.54 |
-| Sequential Read (`ReadIndex`) | 10,314.6 (9,687.6–11,363.5) | 1.10 / 2.74 | 9,609.5 (7,880.9–10,534.9) | 1.14 / 3.27 |
-| Mixed 50% Read / 50% Write | 8,746.5 (5,500.5–9,573.5) | 1.25 / 3.26 | 7,260.2 (6,827.8–8,094.2) | 1.44 / 4.79 |
-| Range Scan (`limit=50`) | 8,402.2 (2,906.7–8,418.0) | 1.30 / 3.87 | 2,331.3 (2,321.8–6,845.6) | 4.78 / 12.70 |
-| Prefix Scan (`limit=50`) | 8,063.0 (3,181.0–8,467.9) | 1.30 / 4.43 | 2,921.9 (2,079.0–6,014.8) | 3.91 / 9.41 |
-| Atomic Multi-Key Txn (`3 keys`) | 5,030.1 (1,371.7–6,450.9) | 2.08 / 7.22 | 5,534.2 (5,178.5–6,129.1) | 1.97 / 5.84 |
-
-### 2. 3-Node vs 5-Node Scaling (LSMEngine, 3-Run Median)
-
-| Workload | 3-Node LSM Median (ops/s, p50 / p99 ms) | 5-Node LSM Median (ops/s, p50 / p99 ms) |
-|---|---:|---:|
-| Random Write | 4,708.3 (2.06 / 9.98) | 3,808.8 (2.75 / 9.22) |
-| Mixed 50/50 | 7,260.2 (1.44 / 4.79) | 4,794.4 (2.17 / 7.35) |
-| Atomic 3-Key Txn | 5,534.2 (1.97 / 5.84) | 3,165.1 (3.27 / 12.57) |
-
-### 3. Compaction Under Load, Background Snapshot Generation, & Cluster Recovery
-
-- **LSMEngine Compaction Under Load** (`64 KiB` memtable, `compaction_trigger=2`, `1 KiB` random writes, `5s` window): **4,444.6 ops/s** (`22,223 ops`, `0 errors`, `p50=2.32 ms`, `p99=8.86 ms`) while completing **260 L0→L1 compactions** on the leader, keeping active SSTable+WAL engine footprint at **237,298 bytes** despite ~22 MiB of logical overwrites (`total_rss=293,376 KiB` across 3 nodes).
-- **Snapshot Generation Under Load (`snapshot_threshold=500`, `1 KiB` writes, `5s`):**
-  - `MemoryEngine`: **3,587.3 ops/s** (`p50=2.45 ms`, `p99=16.93 ms`, `0 errors`, `total_rss=90,380 KiB`), cold 3-node cluster restart & `/readyz` recovery in **556 ms**.
-  - `LSMEngine`: **2,897.7 ops/s** (`p50=3.35 ms`, `p99=15.73 ms`, `0 errors`, `18 compactions`, `total_rss=115,444 KiB`), cold 3-node cluster restart & `/readyz` recovery in **644 ms**.
-- **Snapshot Capture Lock-Free Overhead (`go test -bench=BenchmarkCaptureSnapshotVsSyncEncode`):** `O(1)` immutable snapshot capture takes **205.5 ns/op** (`136 B/op`, `3 allocs/op`) vs **3,689,531 ns/op** (`2,576,315 B/op`) for synchronous 5,000-key encoding inside the apply critical section.
+The earlier Phase 9 baseline (`docs/bench/raftkv2_*.txt`) ran when `scripts/bench-v2.sh` defaulted to `/tmp` (`tmpfs` RAM). Because `tmpfs` omits real physical disk barriers, use the **`/var/tmp` (`ext4`) Real-Disk Hardening Benchmarks** below as the primary reference for durable `fsync=always` performance.
 
 ---
 
-## Hardening Audit Benchmarks (`feat/raftkv-production-hardening`)
+## Hardening Audit Real-Disk Benchmarks (`/var/tmp`, `ext4` on `/dev/sdd`)
 
-Re-executed reproducibly via `scripts/bench-v2.sh` after all Raft CheckQuorum keepalive, large-request framing, WAL single-alloc encoding, LSM manifest cleanup, and linearizability hardening fixes. Raw outputs (including CPU ticks, RSS memory, `/proc/<pid>/io` `read_bytes`, `total_data_dir_kb`, and `/metrics` `avg_append_rpc_ms` / `avg_snap_ms`) live in [docs/benchmark-results/](./benchmark-results/): [workloads.txt](./benchmark-results/workloads.txt), [compaction_snap_recovery.txt](./benchmark-results/compaction_snap_recovery.txt), and [snapshot_capture_microbench.txt](./benchmark-results/snapshot_capture_microbench.txt).
+Re-executed reproducibly via `scripts/bench-v2.sh` on real disk storage (`/var/tmp`, `ext4 /dev/sdd`) after all release hardening fixes. Raw outputs (including CPU ticks, RSS memory, `/proc/<pid>/io` `read_bytes`/`write_bytes`, `total_data_dir_kb`, and `/metrics` `avg_append_rpc_ms`/`avg_snap_ms`) live in [docs/benchmark-results/](./benchmark-results/): [workloads.txt](./benchmark-results/workloads.txt), [compaction_snap_recovery.txt](./benchmark-results/compaction_snap_recovery.txt), and [snapshot_capture_microbench.txt](./benchmark-results/snapshot_capture_microbench.txt).
 
-*(Note: on WSL2 `/tmp` (`tmpfs`), kernel `write_bytes` in `/proc/<pid>/io` reports `0`; persistent/on-disk size is recorded directly via `total_data_dir_kb` and `raftkv_storage_disk_bytes`.)*
+> [!IMPORTANT]
+> Because `ext4` performs real synchronous disk flushes on `fsync=always`, write throughput reflects physical `FUA`/barrier latency (`~505 ops/s` for `MemoryEngine` with Raft WAL `fsync`, and `~138 ops/s` for `LSMEngine` where both the Raft WAL and `LSMEngine` WAL (`lsm_sync_wal=true`) flush to the same virtual disk). Read-only `ReadIndex` operations avoid disk writes and scale to `4,815–6,914 ops/s`.
 
-### 1. MemoryEngine vs LSMEngine (3-Node, 12 Clients, `fsync=always`, 3-Run Median & Min–Max)
+### 1. MemoryEngine vs LSMEngine (3-Node, 12 Clients, `fsync=always`, `/var/tmp` `ext4`, 3-Run Median & Min–Max)
 
 ```mermaid
 xychart-beta
-    title "3-Node 12-Client Throughput Median (ops/s, MemoryEngine vs LSMEngine)"
+    title "3-Node Real-Disk Throughput Median (ops/s, ext4 /var/tmp, fsync=always)"
     x-axis ["RandWrite", "SeqWrite", "RandRead", "SeqRead", "Mixed50", "RangeScan", "PrefixScan", "Txn3Key"]
-    y-axis "Throughput (ops/s)" 0 --> 12000
-    bar [7853, 7761, 11023, 10792, 9536, 9334, 9373, 7226]
-    bar [6755, 6807, 9949, 10007, 8196, 2756, 2666, 6405]
+    y-axis "Throughput (ops/s)" 0 --> 7500
+    bar [505, 518, 6740, 6914, 512, 5697, 5242, 490]
+    bar [138, 142, 4815, 5314, 299, 2262, 2327, 159]
 ```
 
-*(Series 1: `MemoryEngine`; Series 2: `LSMEngine`. All numbers from `docs/benchmark-results/workloads.txt`, localhost WSL2 loopback.)*
+*(Series 1: `MemoryEngine`; Series 2: `LSMEngine`. All figures from `docs/benchmark-results/workloads.txt` on `/var/tmp` `ext4`.)*
 
 | Workload | Memory Median (Min–Max ops/s) | Memory p50 / p95 / p99 (ms) | LSM Median (Min–Max ops/s) | LSM p50 / p95 / p99 (ms) |
 |---|---:|---:|---:|---:|
-| Random Write | 7,852.7 (7,362.1–10,199.8) | 1.43 / 2.53 / 3.57 | 6,754.8 (6,717.9–7,144.7) | 1.65 / 3.00 / 4.20 |
-| Sequential Write | 7,760.9 (7,290.4–9,688.2) | 1.45 / 2.50 / 3.46 | 6,807.2 (5,945.5–7,054.9) | 1.64 / 2.92 / 4.45 |
-| Random Read (`ReadIndex`) | 11,022.7 (10,758.8–12,301.4) | 1.05 / 1.65 / 2.38 | 9,949.1 (9,906.5–9,976.8) | 1.15 / 1.86 / 2.80 |
-| Sequential Read (`ReadIndex`) | 10,791.5 (10,689.9–13,482.6) | 1.07 / 1.68 / 2.47 | 10,006.5 (9,916.1–10,265.6) | 1.14 / 1.87 / 2.75 |
-| Mixed 50/50 | 9,535.8 (9,421.4–10,539.6) | 1.18 / 2.08 / 2.85 | 8,195.8 (8,137.3–8,500.5) | 1.31 / 2.46 / 3.83 |
-| Range Scan (`limit=50`) | 9,334.4 (5,161.4–9,482.0) | 1.19 / 2.25 / 3.16 | 2,756.3 (2,598.3–7,576.6) | 4.02 / 8.29 / 10.83 |
-| Prefix Scan (`limit=50`) | 9,373.1 (9,163.0–9,517.1) | 1.20 / 2.18 / 3.16 | 2,665.8 (2,573.2–6,998.6) | 4.18 / 8.34 / 10.94 |
-| Atomic 3-Key Txn | 7,225.6 (6,274.7–7,230.2) | 1.56 / 2.79 / 3.99 | 6,405.3 (6,369.3–6,418.0) | 1.74 / 3.15 / 4.74 |
+| Random Write | 505.0 (485.2–548.5) | 24.08 / 32.46 / 37.76 | 138.3 (89.7–157.3) | 81.28 / 120.89 / 127.87 |
+| Sequential Write | 518.1 (464.8–591.2) | 22.78 / 32.21 / 34.69 | 142.0 (87.0–152.0) | 77.50 / 145.79 / 171.52 |
+| Random Read (`ReadIndex`) | 6,740.3 (6,325.7–6,862.8) | 1.63 / 3.22 / 4.52 | 4,814.7 (4,667.6–6,246.2) | 2.31 / 4.17 / 5.89 |
+| Sequential Read (`ReadIndex`) | 6,914.3 (6,454.2–8,274.2) | 1.64 / 2.82 / 3.94 | 5,314.3 (4,829.3–6,339.3) | 2.11 / 3.71 / 5.65 |
+| Mixed 50/50 | 511.5 (484.0–545.7) | 22.43 / 40.58 / 51.45 | 299.2 (239.3–304.3) | 39.74 / 64.51 / 76.09 |
+| Range Scan (`limit=50`) | 5,697.0 (5,090.4–6,036.6) | 1.89 / 3.94 / 6.15 | 2,261.6 (2,116.3–2,919.9) | 4.67 / 10.93 / 14.56 |
+| Prefix Scan (`limit=50`) | 5,241.9 (5,124.5–6,622.9) | 2.05 / 4.24 / 5.84 | 2,327.2 (1,874.4–2,703.0) | 4.70 / 9.81 / 12.52 |
+| Atomic 3-Key Txn | 490.0 (349.9–490.9) | 24.18 / 34.46 / 40.61 | 159.0 (158.3–168.3) | 75.07 / 81.47 / 94.27 |
 
-### 2. 3-Node vs 5-Node & Replication Latency (LSMEngine, 3-Run Median)
+### 2. 3-Node vs 5-Node & Replication Latency (LSMEngine, `/var/tmp` `ext4`, 3-Run Median)
 
 ```mermaid
 xychart-beta
-    title "LSMEngine Cluster Size Scaling (3-Node vs 5-Node Median ops/s)"
+    title "LSMEngine 3-Node vs 5-Node Real-Disk Throughput (ops/s)"
     x-axis ["RandWrite", "Mixed50", "Txn3Key"]
-    y-axis "Throughput (ops/s)" 0 --> 9000
-    bar [6755, 8196, 6405]
-    bar [4445, 5557, 4167]
+    y-axis "Throughput (ops/s)" 0 --> 350
+    bar [138, 299, 159]
+    bar [150, 174, 115]
 ```
 
 *(Series 1: 3-Node quorum; Series 2: 5-Node quorum. Source: `docs/benchmark-results/workloads.txt`.)*
 
 | Workload | 3-Node LSM Median (ops/s, p50 / p95 / p99 ms) | 5-Node LSM Median (ops/s, p50 / p95 / p99 ms) |
 |---|---:|---:|
-| Random Write | 6,754.8 (1.65 / 3.00 / 4.20) | 4,444.5 (2.43 / 4.94 / 7.18) |
-| Mixed 50/50 | 8,195.8 (1.31 / 2.46 / 3.83) | 5,557.4 (1.95 / 3.90 / 5.74) |
-| Atomic 3-Key Txn | 6,405.3 (1.74 / 3.15 / 4.74) | 4,167.1 (2.58 / 5.36 / 8.49) |
+| Random Write | 138.3 (81.28 / 120.89 / 127.87) | 150.0 (79.94 / 97.79 / 171.65) |
+| Mixed 50/50 | 299.2 (39.74 / 64.51 / 76.09) | 174.3 (71.23 / 116.86 / 140.80) |
+| Atomic 3-Key Txn | 159.0 (75.07 / 81.47 / 94.27) | 114.7 (84.29 / 179.71 / 207.62) |
 
-- **Resource & Replication Telemetry:** 3-node LSM runs averaged `0.786 ms` mean `AppendEntries` RTT (`total_rss=247,764–262,284 KiB`, `cpu_ticks=15,414–16,263`, `total_data_dir=93,764–97,380 KiB`); 5-node LSM runs averaged `1.271 ms` mean `AppendEntries` RTT (`total_rss=363,804–366,060 KiB`, `cpu_ticks=7,008–7,017`).
-- **Compaction Under Load (`64 KiB` memtable, `trigger=2`, 5 s, 1 KiB writes):** **5,462.2 ops/s** (`27,316 ops`, `0 errors`, `p50=2.00 ms`, `p99=5.43 ms`) with **324 L0->L1 compactions** keeping storage bytes at `231,213 B` (`total_rss=337,148 KiB`).
+- **Resource, Disk I/O & Replication Telemetry:**
+  - `MemoryEngine` (3n): `io_write_kb = 55,888–59,248 KiB`, `avg_append_rpc_ms = 1.168–1.428 ms`, `total_rss = 97,712–103,452 KiB`, `cpu_ticks = 8,963–9,267`.
+  - `LSMEngine` (3n): `io_write_kb = 90,816–108,496 KiB`, `avg_append_rpc_ms = 1.553–2.026 ms`, `total_rss = 98,080–104,172 KiB`, `cpu_ticks = 10,367–11,022`.
+  - `LSMEngine` (5n): `io_write_kb = 73,280–107,696 KiB`, `avg_append_rpc_ms = 5.987–10.350 ms`, `total_rss = 138,392–153,496 KiB`, `cpu_ticks = 2,703–3,213`.
+- **Compaction Under Load (`64 KiB` memtable, `trigger=2`, 5 s, 1 KiB writes):** **155.2 ops/s** (`776 ops`, `0 errors`, `p50=72.64 ms`, `p99=108.93 ms`) with **11 L0->L1 compactions** (`io_write_kb = 46,004 KiB`, active storage footprint `278,873 B`, `total_rss = 81,968 KiB`).
 - **Snapshot Under Load (`threshold=500`, 1 KiB writes) & Cold Restart Recovery:**
-  - `MemoryEngine`: **5,556.4 ops/s** (`p50=1.95 ms`, `p99=5.32 ms`, `0 errors`, `avg_snap_ms=0.804 ms`), cluster recovery to `/readyz` in **869 ms**.
-  - `LSMEngine`: **4,814.7 ops/s** (`p50=2.13 ms`, `p99=8.46 ms`, `0 errors`, `29 compactions`, `avg_snap_ms=0.812 ms`), cluster recovery to `/readyz` in **632 ms**.
-- **Snapshot Capture Microbenchmark (`BenchmarkCaptureImmutableVsFullEncode`, 1,000 keys):** `CaptureImmutableSnapshotOnly` took **215.2 ns/op** (`224 B/op`, `5 allocs/op`) vs **800,989 ns/op** (`1,272,333 B/op`, `5,026 allocs/op`) for `FullSyncEncodeSnapshot`.
+  - `MemoryEngine`: **442.5 ops/s** (`p50=25.28 ms`, `p99=66.75 ms`, `0 errors`, `avg_snap_ms=34.298 ms`, `io_write_kb=27,724 KiB`), cluster recovery to `/readyz` in **689 ms**.
+  - `LSMEngine`: **169.0 ops/s** (`p50=68.73 ms`, `p99=102.66 ms`, `0 errors`, `avg_snap_ms=31.359 ms`, `io_write_kb=42,396 KiB`), cluster recovery to `/readyz` in **826 ms**.
+- **Snapshot Capture Microbenchmark (`BenchmarkCaptureImmutableVsFullEncode`, 1,000 keys):** `CaptureImmutableSnapshotOnly` took **568.4 ns/op** (`224 B/op`, `5 allocs/op`) vs **2,900,121 ns/op** (`1,272,332 B/op`, `5,026 allocs/op`) for `FullSyncEncodeSnapshot`.
 

@@ -2,7 +2,7 @@ goos: linux
 goarch: amd64
 pkg: github.com/roohi147/raftkv/internal/server
 cpu: 11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz
-BenchmarkCaptureImmutableVsFullEncode/CaptureImmutableSnapshotOnly-8         	 5545680	       215.2 ns/op	     224 B/op	       5 allocs/op
-BenchmarkCaptureImmutableVsFullEncode/FullSyncEncodeSnapshot-8               	    1638	    800989 ns/op	 1272333 B/op	    5026 allocs/op
+BenchmarkCaptureImmutableVsFullEncode/CaptureImmutableSnapshotOnly-8         	 2681241	       568.4 ns/op	     224 B/op	       5 allocs/op
+BenchmarkCaptureImmutableVsFullEncode/FullSyncEncodeSnapshot-8               	     597	   2900121 ns/op	 1272332 B/op	    5026 allocs/op
 PASS
-ok  	github.com/roohi147/raftkv/internal/server	2.821s
+ok  	github.com/roohi147/raftkv/internal/server	5.019s

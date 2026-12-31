@@ -13,7 +13,8 @@ mkdir -p "$(dirname "${OUT_WORKLOADS}")" "$(dirname "${OUT_OPS}")"
 go build -o bin/raftkv-server ./cmd/raftkv-server
 go build -o bin/raftkv-bench ./cmd/raftkv-bench
 
-TMP_BASE="$(mktemp -d /tmp/raftkv-bench-v2-XXXXXX)"
+BENCH_TMP_ROOT="${BENCH_TMP_ROOT:-/var/tmp}"
+TMP_BASE="$(mktemp -d "${BENCH_TMP_ROOT}/raftkv-bench-v2-XXXXXX")"
 PIDS=()
 CLUSTER_ADDRS=""
 
@@ -152,6 +153,7 @@ next_base_port() {
 {
   echo "# RaftKV 2.0 Workloads Benchmark ($(date -u '+%Y-%m-%dT%H:%M:%SZ'))"
   echo "# Host: $(uname -srm) | Go: $(go version) | Clients=12 | Warmup=1s | Duration=3s | Fsync=always"
+  echo "# Storage Mount: $(df -PT "${TMP_BASE}" | tail -n 1 | awk '{print $2, $1, $7}')"
   echo ""
 
   for engine in memory lsm; do
@@ -194,6 +196,7 @@ next_base_port() {
 
 {
   echo "# RaftKV 2.0 Compaction, Snapshot Under Load, & Recovery ($(date -u '+%Y-%m-%dT%H:%M:%SZ'))"
+  echo "# Storage Mount: $(df -PT "${TMP_BASE}" | tail -n 1 | awk '{print $2, $1, $7}')"
   echo ""
 
   echo "=== 1. Compaction under concurrent writes (LSM 64 KiB memtable, trigger=2, 1 KB values) ==="

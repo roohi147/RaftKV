@@ -1,98 +1,99 @@
-# RaftKV 2.0 Workloads Benchmark (2026-12-30T11:05:41Z)
+# RaftKV 2.0 Workloads Benchmark (2026-12-30T17:43:27Z)
 # Host: Linux 6.6.87.2-microsoft-standard-WSL2 x86_64 | Go: go version go1.27.5 linux/amd64 | Clients=12 | Warmup=1s | Duration=3s | Fsync=always
+# Storage Mount: ext4 /dev/sdd /
 
 === Engine: memory (3-node) ===
 -- Run 1 --
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| memory-3n-rand-write-r1 | 30601 | 0 | 10199.8 | 1.10 | 1.93 | 2.63 | 3.97 |
-| memory-3n-seq-write-r1 | 29065 | 0 | 9688.2 | 1.16 | 2.04 | 2.83 | 4.53 |
-| memory-3n-rand-read-r1 | 36906 | 0 | 12301.4 | 0.90 | 1.57 | 2.53 | 7.63 |
-| memory-3n-seq-read-r1 | 40454 | 0 | 13482.6 | 0.86 | 1.31 | 1.90 | 2.53 |
-| memory-3n-mixed-r1 | 31619 | 0 | 10539.6 | 1.05 | 1.92 | 2.86 | 4.37 |
-| memory-3n-scan-r1 | 15486 | 0 | 5161.4 | 1.69 | 5.61 | 11.81 | 32.69 |
-| memory-3n-scan-prefix-r1 | 27489 | 0 | 9163.0 | 1.19 | 2.39 | 3.20 | 4.27 |
-| memory-3n-txn3-r1 | 21678 | 0 | 7225.6 | 1.54 | 2.79 | 3.99 | 7.00 |
-TELEMETRY memory-3n-r1: total_rss_kb=207132 cpu_ticks=14485 io_read_kb=14864 io_write_kb=0 total_data_dir_kb=115728 leader_keys=500 leader_compactions=0 leader_storage_disk_bytes=0 avg_append_rpc_ms=0.634 avg_snap_ms=0.812
+| memory-3n-rand-write-r1 | 1456 | 0 | 485.2 | 27.28 | 34.43 | 36.48 | 42.49 |
+| memory-3n-seq-write-r1 | 1774 | 0 | 591.2 | 19.28 | 30.18 | 92.03 | 133.76 |
+| memory-3n-rand-read-r1 | 20590 | 0 | 6862.8 | 1.57 | 3.15 | 4.85 | 8.26 |
+| memory-3n-seq-read-r1 | 24827 | 0 | 8274.2 | 1.38 | 2.35 | 3.33 | 4.86 |
+| memory-3n-mixed-r1 | 1452 | 0 | 484.0 | 22.66 | 45.73 | 59.04 | 67.14 |
+| memory-3n-scan-r1 | 18110 | 0 | 6036.6 | 1.69 | 3.94 | 6.15 | 15.41 |
+| memory-3n-scan-prefix-r1 | 19870 | 0 | 6622.9 | 1.62 | 3.42 | 4.68 | 5.91 |
+| memory-3n-txn3-r1 | 1470 | 0 | 490.0 | 24.18 | 34.46 | 39.20 | 40.32 |
+TELEMETRY memory-3n-r1: total_rss_kb=103452 cpu_ticks=8963 io_read_kb=14724 io_write_kb=58984 total_data_dir_kb=8116 leader_keys=500 leader_compactions=0 leader_storage_disk_bytes=0 avg_append_rpc_ms=1.168 avg_snap_ms=0
 -- Run 2 --
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| memory-3n-rand-write-r2 | 23563 | 0 | 7852.7 | 1.43 | 2.53 | 3.57 | 4.95 |
-| memory-3n-seq-write-r2 | 21872 | 0 | 7290.4 | 1.53 | 2.76 | 3.83 | 5.96 |
-| memory-3n-rand-read-r2 | 33068 | 0 | 11022.7 | 1.05 | 1.65 | 2.31 | 3.33 |
-| memory-3n-seq-read-r2 | 32376 | 0 | 10791.5 | 1.07 | 1.68 | 2.40 | 3.58 |
-| memory-3n-mixed-r2 | 28613 | 0 | 9535.8 | 1.18 | 2.08 | 2.84 | 3.85 |
-| memory-3n-scan-r2 | 28447 | 0 | 9482.0 | 1.17 | 2.22 | 3.16 | 4.71 |
-| memory-3n-scan-prefix-r2 | 28553 | 0 | 9517.1 | 1.17 | 2.16 | 3.16 | 4.94 |
-| memory-3n-txn3-r2 | 18826 | 0 | 6274.7 | 1.71 | 3.40 | 5.57 | 10.12 |
-TELEMETRY memory-3n-r2: total_rss_kb=119580 cpu_ticks=14754 io_read_kb=14752 io_write_kb=0 total_data_dir_kb=94968 leader_keys=500 leader_compactions=0 leader_storage_disk_bytes=0 avg_append_rpc_ms=0.694 avg_snap_ms=0.992
+| memory-3n-rand-write-r2 | 1515 | 0 | 505.0 | 24.08 | 32.46 | 47.26 | 55.65 |
+| memory-3n-seq-write-r2 | 1555 | 0 | 518.1 | 22.78 | 32.21 | 34.69 | 40.29 |
+| memory-3n-rand-read-r2 | 20226 | 0 | 6740.3 | 1.63 | 3.23 | 4.51 | 6.51 |
+| memory-3n-seq-read-r2 | 20745 | 0 | 6914.3 | 1.64 | 2.82 | 3.94 | 5.54 |
+| memory-3n-mixed-r2 | 1637 | 0 | 545.7 | 21.02 | 38.21 | 46.11 | 53.89 |
+| memory-3n-scan-r2 | 17092 | 0 | 5697.0 | 1.89 | 3.89 | 5.19 | 7.42 |
+| memory-3n-scan-prefix-r2 | 15726 | 0 | 5241.9 | 2.05 | 4.24 | 5.84 | 8.46 |
+| memory-3n-txn3-r2 | 1473 | 0 | 490.9 | 24.03 | 30.73 | 40.61 | 46.72 |
+TELEMETRY memory-3n-r2: total_rss_kb=102492 cpu_ticks=9226 io_read_kb=14724 io_write_kb=59248 total_data_dir_kb=7912 leader_keys=500 leader_compactions=0 leader_storage_disk_bytes=0 avg_append_rpc_ms=1.334 avg_snap_ms=0
 -- Run 3 --
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| memory-3n-rand-write-r3 | 22088 | 0 | 7362.1 | 1.49 | 2.69 | 4.11 | 13.94 |
-| memory-3n-seq-write-r3 | 23283 | 0 | 7760.9 | 1.45 | 2.50 | 3.46 | 5.54 |
-| memory-3n-rand-read-r3 | 32279 | 0 | 10758.8 | 1.07 | 1.71 | 2.38 | 3.41 |
-| memory-3n-seq-read-r3 | 32070 | 0 | 10689.9 | 1.08 | 1.71 | 2.47 | 3.49 |
-| memory-3n-mixed-r3 | 28267 | 0 | 9421.4 | 1.19 | 2.09 | 2.85 | 4.02 |
-| memory-3n-scan-r3 | 28004 | 0 | 9334.4 | 1.19 | 2.25 | 3.12 | 4.39 |
-| memory-3n-scan-prefix-r3 | 28132 | 0 | 9373.1 | 1.20 | 2.18 | 3.12 | 5.25 |
-| memory-3n-txn3-r3 | 21691 | 0 | 7230.2 | 1.56 | 2.71 | 3.76 | 5.12 |
-TELEMETRY memory-3n-r3: total_rss_kb=142864 cpu_ticks=14782 io_read_kb=14768 io_write_kb=0 total_data_dir_kb=103500 leader_keys=500 leader_compactions=0 leader_storage_disk_bytes=0 avg_append_rpc_ms=0.659 avg_snap_ms=0.777
+| memory-3n-rand-write-r3 | 1646 | 0 | 548.5 | 21.90 | 29.28 | 37.76 | 40.19 |
+| memory-3n-seq-write-r3 | 1395 | 0 | 464.8 | 28.40 | 32.61 | 33.28 | 34.94 |
+| memory-3n-rand-read-r3 | 18978 | 0 | 6325.7 | 1.76 | 3.22 | 4.52 | 6.95 |
+| memory-3n-seq-read-r3 | 19365 | 0 | 6454.2 | 1.75 | 3.04 | 4.24 | 6.36 |
+| memory-3n-mixed-r3 | 1535 | 0 | 511.5 | 22.43 | 40.58 | 51.45 | 57.38 |
+| memory-3n-scan-r3 | 15272 | 0 | 5090.4 | 2.05 | 4.62 | 6.24 | 8.77 |
+| memory-3n-scan-prefix-r3 | 15374 | 0 | 5124.5 | 2.08 | 4.44 | 6.25 | 8.65 |
+| memory-3n-txn3-r3 | 1050 | 0 | 349.9 | 27.86 | 68.86 | 80.96 | 82.24 |
+TELEMETRY memory-3n-r3: total_rss_kb=97712 cpu_ticks=9267 io_read_kb=14796 io_write_kb=55888 total_data_dir_kb=7204 leader_keys=500 leader_compactions=0 leader_storage_disk_bytes=0 avg_append_rpc_ms=1.428 avg_snap_ms=0
 
 === Engine: lsm (3-node) ===
 -- Run 1 --
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lsm-3n-rand-write-r1 | 21436 | 0 | 7144.7 | 1.56 | 2.82 | 4.07 | 7.32 |
-| lsm-3n-seq-write-r1 | 17839 | 0 | 5945.5 | 1.83 | 3.59 | 5.64 | 10.42 |
-| lsm-3n-rand-read-r1 | 29852 | 0 | 9949.1 | 1.12 | 1.92 | 2.94 | 9.07 |
-| lsm-3n-seq-read-r1 | 30797 | 0 | 10265.6 | 1.11 | 1.82 | 2.64 | 3.90 |
-| lsm-3n-mixed-r1 | 25506 | 0 | 8500.5 | 1.29 | 2.42 | 3.60 | 6.16 |
-| lsm-3n-scan-r1 | 8269 | 0 | 2756.3 | 4.02 | 8.29 | 10.83 | 15.67 |
-| lsm-3n-scan-prefix-r1 | 8002 | 0 | 2665.8 | 4.18 | 8.34 | 10.94 | 14.14 |
-| lsm-3n-txn3-r1 | 19216 | 0 | 6405.3 | 1.71 | 3.30 | 5.03 | 8.77 |
-TELEMETRY lsm-3n-r1: total_rss_kb=250948 cpu_ticks=16263 io_read_kb=14776 io_write_kb=0 total_data_dir_kb=93764 leader_keys=558 leader_compactions=13 leader_storage_disk_bytes=217010 avg_append_rpc_ms=0.786 avg_snap_ms=1.448
+| lsm-3n-rand-write-r1 | 269 | 0 | 89.7 | 129.47 | 161.79 | 163.84 | 164.74 |
+| lsm-3n-seq-write-r1 | 261 | 0 | 87.0 | 133.63 | 165.63 | 191.23 | 199.17 |
+| lsm-3n-rand-read-r1 | 18746 | 0 | 6246.2 | 1.78 | 3.30 | 4.54 | 6.27 |
+| lsm-3n-seq-read-r1 | 19021 | 0 | 6339.3 | 1.77 | 3.12 | 4.55 | 6.23 |
+| lsm-3n-mixed-r1 | 718 | 0 | 239.3 | 42.78 | 116.61 | 151.29 | 183.55 |
+| lsm-3n-scan-r1 | 8760 | 0 | 2919.9 | 3.65 | 8.18 | 11.15 | 15.03 |
+| lsm-3n-scan-prefix-r1 | 8109 | 0 | 2703.0 | 4.19 | 8.35 | 10.29 | 12.87 |
+| lsm-3n-txn3-r1 | 505 | 0 | 168.3 | 70.66 | 80.45 | 95.81 | 99.84 |
+TELEMETRY lsm-3n-r1: total_rss_kb=98080 cpu_ticks=10367 io_read_kb=14908 io_write_kb=90816 total_data_dir_kb=6984 leader_keys=7007 leader_compactions=0 leader_storage_disk_bytes=1.228353e+06 avg_append_rpc_ms=1.553 avg_snap_ms=0
 -- Run 2 --
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lsm-3n-rand-write-r2 | 20266 | 0 | 6754.8 | 1.65 | 3.03 | 4.20 | 7.29 |
-| lsm-3n-seq-write-r2 | 21167 | 0 | 7054.9 | 1.58 | 2.82 | 4.08 | 8.85 |
-| lsm-3n-rand-read-r2 | 29941 | 0 | 9976.8 | 1.15 | 1.86 | 2.80 | 4.91 |
-| lsm-3n-seq-read-r2 | 30028 | 0 | 10006.5 | 1.14 | 1.87 | 2.73 | 4.79 |
-| lsm-3n-mixed-r2 | 24588 | 0 | 8195.8 | 1.31 | 2.46 | 3.90 | 15.13 |
-| lsm-3n-scan-r2 | 22732 | 0 | 7576.6 | 1.42 | 2.98 | 3.97 | 5.43 |
-| lsm-3n-scan-prefix-r2 | 20996 | 0 | 6998.6 | 1.51 | 3.25 | 4.50 | 7.82 |
-| lsm-3n-txn3-r2 | 19256 | 0 | 6418.0 | 1.75 | 3.11 | 4.72 | 7.13 |
-TELEMETRY lsm-3n-r2: total_rss_kb=262284 cpu_ticks=15414 io_read_kb=14892 io_write_kb=0 total_data_dir_kb=97380 leader_keys=18798 leader_compactions=13 leader_storage_disk_bytes=2.492993e+06 avg_append_rpc_ms=0.741 avg_snap_ms=1.562
+| lsm-3n-rand-write-r2 | 415 | 0 | 138.3 | 81.28 | 120.89 | 127.87 | 132.99 |
+| lsm-3n-seq-write-r2 | 426 | 0 | 142.0 | 77.50 | 145.79 | 171.52 | 182.27 |
+| lsm-3n-rand-read-r2 | 14008 | 0 | 4667.6 | 2.37 | 4.49 | 6.66 | 10.47 |
+| lsm-3n-seq-read-r2 | 14488 | 0 | 4829.3 | 2.27 | 4.40 | 6.29 | 11.52 |
+| lsm-3n-mixed-r2 | 913 | 0 | 304.3 | 38.49 | 62.11 | 70.53 | 73.92 |
+| lsm-3n-scan-r2 | 6349 | 0 | 2116.3 | 5.08 | 11.48 | 15.18 | 19.65 |
+| lsm-3n-scan-prefix-r2 | 5628 | 0 | 1874.4 | 5.97 | 12.27 | 15.77 | 20.38 |
+| lsm-3n-txn3-r2 | 477 | 0 | 159.0 | 75.07 | 83.45 | 94.27 | 98.75 |
+TELEMETRY lsm-3n-r2: total_rss_kb=101628 cpu_ticks=11022 io_read_kb=14776 io_write_kb=105160 total_data_dir_kb=7888 leader_keys=7007 leader_compactions=0 leader_storage_disk_bytes=1.205963e+06 avg_append_rpc_ms=2.026 avg_snap_ms=0
 -- Run 3 --
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lsm-3n-rand-write-r3 | 20154 | 0 | 6717.9 | 1.66 | 3.00 | 4.45 | 7.28 |
-| lsm-3n-seq-write-r3 | 20422 | 0 | 6807.2 | 1.64 | 2.92 | 4.45 | 10.28 |
-| lsm-3n-rand-read-r3 | 29720 | 0 | 9906.5 | 1.16 | 1.86 | 2.80 | 4.23 |
-| lsm-3n-seq-read-r3 | 29751 | 0 | 9916.1 | 1.15 | 1.89 | 2.75 | 4.12 |
-| lsm-3n-mixed-r3 | 24412 | 0 | 8137.3 | 1.34 | 2.55 | 3.83 | 6.38 |
-| lsm-3n-scan-r3 | 7797 | 0 | 2598.3 | 4.22 | 8.83 | 13.05 | 38.98 |
-| lsm-3n-scan-prefix-r3 | 7720 | 0 | 2573.2 | 4.39 | 8.72 | 11.34 | 13.91 |
-| lsm-3n-txn3-r3 | 19109 | 0 | 6369.3 | 1.74 | 3.15 | 4.74 | 7.23 |
-TELEMETRY lsm-3n-r3: total_rss_kb=247764 cpu_ticks=16244 io_read_kb=14820 io_write_kb=0 total_data_dir_kb=94344 leader_keys=18798 leader_compactions=12 leader_storage_disk_bytes=2.874388e+06 avg_append_rpc_ms=0.800 avg_snap_ms=0.686
+| lsm-3n-rand-write-r3 | 472 | 0 | 157.3 | 76.09 | 81.15 | 87.68 | 90.75 |
+| lsm-3n-seq-write-r3 | 457 | 0 | 152.0 | 76.35 | 89.92 | 101.63 | 102.40 |
+| lsm-3n-rand-read-r3 | 14447 | 0 | 4814.7 | 2.31 | 4.17 | 5.89 | 9.20 |
+| lsm-3n-seq-read-r3 | 15944 | 0 | 5314.3 | 2.11 | 3.71 | 5.65 | 8.16 |
+| lsm-3n-mixed-r3 | 898 | 0 | 299.2 | 39.74 | 64.51 | 76.09 | 81.28 |
+| lsm-3n-scan-r3 | 6785 | 0 | 2261.6 | 4.67 | 10.93 | 14.56 | 18.99 |
+| lsm-3n-scan-prefix-r3 | 6982 | 0 | 2327.2 | 4.70 | 9.81 | 12.52 | 16.93 |
+| lsm-3n-txn3-r3 | 475 | 0 | 158.3 | 75.26 | 81.47 | 86.21 | 88.06 |
+TELEMETRY lsm-3n-r3: total_rss_kb=104172 cpu_ticks=10838 io_read_kb=14844 io_write_kb=108496 total_data_dir_kb=7924 leader_keys=7007 leader_compactions=0 leader_storage_disk_bytes=1.195707e+06 avg_append_rpc_ms=1.861 avg_snap_ms=0
 
 === 3-node vs 5-node (LSM engine, mixed 50/50 & write) ===
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lsm-5n-rand-write-r1 | 13334 | 0 | 4444.5 | 2.43 | 4.94 | 7.47 | 13.81 |
-| lsm-5n-mixed-r1 | 16750 | 0 | 5583.2 | 1.94 | 3.90 | 5.74 | 8.97 |
-| lsm-5n-txn3-r1 | 12524 | 0 | 4174.3 | 2.54 | 5.36 | 8.46 | 17.18 |
-TELEMETRY lsm-5n-r1: total_rss_kb=366060 cpu_ticks=7017 io_read_kb=14672 io_write_kb=0 total_data_dir_kb=88900 leader_keys=12701 leader_compactions=6 leader_storage_disk_bytes=1.990314e+06 avg_append_rpc_ms=1.216 avg_snap_ms=0
+| lsm-5n-rand-write-r1 | 450 | 0 | 150.0 | 79.94 | 84.22 | 92.48 | 93.57 |
+| lsm-5n-mixed-r1 | 453 | 0 | 151.0 | 77.89 | 140.29 | 156.54 | 177.02 |
+| lsm-5n-txn3-r1 | 229 | 0 | 76.3 | 160.64 | 179.71 | 207.62 | 209.28 |
+TELEMETRY lsm-5n-r1: total_rss_kb=138392 cpu_ticks=2703 io_read_kb=14644 io_write_kb=77664 total_data_dir_kb=6164 leader_keys=0 leader_compactions=0 leader_storage_disk_bytes=686867 avg_append_rpc_ms=9.624 avg_snap_ms=0
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lsm-5n-rand-write-r2 | 13359 | 0 | 4451.5 | 2.41 | 5.03 | 7.15 | 15.52 |
-| lsm-5n-mixed-r2 | 16677 | 0 | 5557.4 | 1.95 | 3.85 | 5.72 | 13.34 |
-| lsm-5n-txn3-r2 | 11048 | 0 | 3682.6 | 2.85 | 6.04 | 9.39 | 21.57 |
-TELEMETRY lsm-5n-r2: total_rss_kb=363804 cpu_ticks=7008 io_read_kb=14860 io_write_kb=0 total_data_dir_kb=76240 leader_keys=541 leader_compactions=6 leader_storage_disk_bytes=596064 avg_append_rpc_ms=1.271 avg_snap_ms=0
+| lsm-5n-rand-write-r2 | 228 | 0 | 76.0 | 154.11 | 241.53 | 268.80 | 282.88 |
+| lsm-5n-mixed-r2 | 523 | 0 | 174.3 | 71.23 | 116.86 | 140.80 | 153.60 |
+| lsm-5n-txn3-r2 | 344 | 0 | 114.7 | 84.29 | 182.40 | 215.29 | 215.81 |
+TELEMETRY lsm-5n-r2: total_rss_kb=139844 cpu_ticks=3002 io_read_kb=14784 io_write_kb=73280 total_data_dir_kb=6224 leader_keys=0 leader_compactions=0 leader_storage_disk_bytes=688998 avg_append_rpc_ms=10.350 avg_snap_ms=0
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lsm-5n-rand-write-r3 | 13282 | 0 | 4425.7 | 2.45 | 4.83 | 7.18 | 12.49 |
-| lsm-5n-mixed-r3 | 14511 | 0 | 4836.9 | 2.17 | 4.66 | 7.36 | 15.66 |
-| lsm-5n-txn3-r3 | 12502 | 0 | 4167.1 | 2.58 | 5.13 | 8.49 | 15.10 |
-TELEMETRY lsm-5n-r3: total_rss_kb=363852 cpu_ticks=7014 io_read_kb=14824 io_write_kb=0 total_data_dir_kb=82420 leader_keys=6621 leader_compactions=6 leader_storage_disk_bytes=1.233574e+06 avg_append_rpc_ms=1.302 avg_snap_ms=0
+| lsm-5n-rand-write-r3 | 461 | 0 | 153.6 | 74.50 | 97.79 | 171.65 | 174.59 |
+| lsm-5n-mixed-r3 | 821 | 0 | 273.6 | 42.81 | 71.94 | 100.73 | 116.73 |
+| lsm-5n-txn3-r3 | 469 | 0 | 156.3 | 72.45 | 110.14 | 125.44 | 142.46 |
+TELEMETRY lsm-5n-r3: total_rss_kb=153496 cpu_ticks=3213 io_read_kb=14664 io_write_kb=107696 total_data_dir_kb=8724 leader_keys=6809 leader_compactions=0 leader_storage_disk_bytes=965779 avg_append_rpc_ms=5.987 avg_snap_ms=0

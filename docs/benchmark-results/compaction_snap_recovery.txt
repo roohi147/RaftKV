@@ -1,21 +1,22 @@
-# RaftKV 2.0 Compaction, Snapshot Under Load, & Recovery (2026-12-30T11:09:52Z)
+# RaftKV 2.0 Compaction, Snapshot Under Load, & Recovery (2026-12-30T17:49:48Z)
+# Storage Mount: ext4 /dev/sdd /
 
 === 1. Compaction under concurrent writes (LSM 64 KiB memtable, trigger=2, 1 KB values) ===
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lsm-compact-under-load | 27316 | 0 | 5462.2 | 2.00 | 3.92 | 5.43 | 10.49 |
-TELEMETRY compact-under-load: total_rss_kb=337148 cpu_ticks=3076 io_read_kb=14636 io_write_kb=0 total_data_dir_kb=106224 leader_keys=215 leader_compactions=324 leader_storage_disk_bytes=231213 avg_append_rpc_ms=1.088 avg_snap_ms=0
+| lsm-compact-under-load | 776 | 0 | 155.2 | 72.64 | 100.03 | 108.93 | 119.61 |
+TELEMETRY compact-under-load: total_rss_kb=81968 cpu_ticks=958 io_read_kb=14596 io_write_kb=46004 total_data_dir_kb=4732 leader_keys=362 leader_compactions=11 leader_storage_disk_bytes=278873 avg_append_rpc_ms=5.855 avg_snap_ms=0
 
 === 2. Snapshot generation under concurrent write load (threshold=500, 1 KB values) ===
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| memory-snap-under-load | 27782 | 0 | 5556.4 | 1.95 | 3.88 | 5.32 | 10.02 |
-TELEMETRY snap-under-load-memory: total_rss_kb=98544 cpu_ticks=3039 io_read_kb=14756 io_write_kb=0 total_data_dir_kb=93060 leader_keys=300 leader_compactions=0 leader_storage_disk_bytes=0 avg_append_rpc_ms=1.056 avg_snap_ms=0.804
+| memory-snap-under-load | 2213 | 0 | 442.5 | 25.28 | 37.31 | 66.75 | 108.16 |
+TELEMETRY snap-under-load-memory: total_rss_kb=81948 cpu_ticks=803 io_read_kb=14628 io_write_kb=27724 total_data_dir_kb=11464 leader_keys=300 leader_compactions=0 leader_storage_disk_bytes=0 avg_append_rpc_ms=8.886 avg_snap_ms=34.298
 --- Measuring cluster restart recovery time (memory) ---
-RECOVERY_DURATION memory_3node_ms=869
+RECOVERY_DURATION memory_3node_ms=689
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lsm-snap-under-load | 24075 | 0 | 4814.7 | 2.13 | 5.08 | 8.46 | 13.77 |
-TELEMETRY snap-under-load-lsm: total_rss_kb=126356 cpu_ticks=3150 io_read_kb=14912 io_write_kb=0 total_data_dir_kb=85252 leader_keys=315 leader_compactions=29 leader_storage_disk_bytes=622886 avg_append_rpc_ms=1.229 avg_snap_ms=0.812
+| lsm-snap-under-load | 845 | 0 | 169.0 | 68.73 | 85.25 | 102.66 | 106.75 |
+TELEMETRY snap-under-load-lsm: total_rss_kb=78716 cpu_ticks=987 io_read_kb=14768 io_write_kb=42396 total_data_dir_kb=10288 leader_keys=2669 leader_compactions=0 leader_storage_disk_bytes=1.345859e+06 avg_append_rpc_ms=7.488 avg_snap_ms=31.359
 --- Measuring cluster restart recovery time (lsm) ---
-RECOVERY_DURATION lsm_3node_ms=632
+RECOVERY_DURATION lsm_3node_ms=826

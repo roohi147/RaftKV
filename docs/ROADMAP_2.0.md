@@ -102,7 +102,7 @@ flowchart LR
 | **8. Advanced Testing** | 5 | Storage crash/compaction/disk-full tests, txn conflict tests, resumable snapshot fault tests, extended Porcupine linearizability (incl. Scan + Txn), 5 new fuzzers | `internal/storage`, `internal/raft`, `test/chaos`, `test/linearizability` |
 | **9. Performance & Scalability** | 5 | Extended `raftkv-bench` (Memory vs LSM, random/seq, scans, txns, compaction under load, memory/CPU/disk amp), repeatable runs in `docs/BENCHMARKS.md` | `cmd/raftkv-bench`, `docs/BENCHMARKS.md` |
 | **10. Deployment & Ops** | 6 | Kubernetes `StatefulSet`, headless/client Services, PVC/ConfigMap/Secret/PDB/probes/anti-affinity, Helm chart, `docs/OPERATIONS.md` | `deploy/k8s`, `deploy/helm`, `docs/OPERATIONS.md` |
-| **11. API, CLI & Docs** | 6 | Scan/Txn/Diagnostics/Stats/Verify CLI & Go SDK examples, final `README.md`, `DESIGN_DECISIONS.md`, `PROGRESS.md`, `CHANGELOG.md` | `pkg/client`, `cmd/raftkv`, `README.md`, `docs/*` |
+| **11. API, CLI & Docs** | 6 | Scan/Txn/Diagnostics/Stats/Verify CLI & Go SDK examples, final `README.md`, `DESIGN_DECISIONS.md`, `CHANGELOG.md` | `pkg/client`, `cmd/raftkv`, `README.md`, `docs/*` |
 
 ---
 

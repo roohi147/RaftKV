@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Phase 0: Repository skeleton, MIT license, `.gitignore`, `PROMPT.md`, `PROGRESS.md`, `Makefile`, `.golangci.yml`, `.github/workflows/ci.yml`, and initial `docs/ARCHITECTURE.md` with Mermaid diagrams.
+- Phase 0: Repository skeleton, MIT license, `.gitignore`, `Makefile`, `.golangci.yml`, `.github/workflows/ci.yml`, and initial `docs/ARCHITECTURE.md` with Mermaid diagrams.
 - Phase 1: Segmented CRC32C WAL with torn-tail truncation, mid-log corruption refusal, `SyncAlways`/`SyncBatch` (2 ms deferred-fsync window), and `FuzzDecodeRecord` (`internal/wal`, `docs/WAL_FORMAT.md`); atomic snapshot store with fallback recovery and `FuzzDecodeHeader` (`internal/snapshot`); deterministic KV state machine with `(client_id, seq)` dedup and leader-timestamp session expiry (`internal/kv`).
 - Phase 2: Protobuf schemas (`raft.proto`, `kv.proto`, `admin.proto`) and `buf` codegen (`gen/raftkv/v1`); protobuf `kv.Command` encoding; hierarchical configuration (`internal/config`); real & deterministic fake clocks (`internal/clock`); `Transport` interface with `SimNet` fault-injecting network and `GRPCTransport` with 1 MiB streaming `InstallSnapshot` (`internal/transport`); HTTP admin server (`/healthz`, `/readyz`, `/metrics`, `/debug/pprof/`) and runnable `raftkv-server` binary.
 - Phase 3: Single-goroutine Raft consensus event loop (`internal/raft`), randomized election timers, `RequestVote` with §5.4.1 log up-to-date check, `PreVote` (§9.6), leader heartbeats, `CheckQuorum` step-down, and `HardState` persistence via `Storage`/`WALStorage`, verified with `-count=50`.
@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Phase 10: Isolated Prometheus metrics registry (`internal/metrics`, all `raftkv_*` collectors wired to `/metrics`), WAL/Raft timing hooks, `role` fields across Raft logs, graceful `<10s` shutdown with automatic leadership transfer + WAL flush, streaming `Backup` RPC + `raftkv backup -o`, and `raftkv-server --restore` single-node cluster recovery.
 - Phase 11: HdrHistogram benchmark tool (`cmd/raftkv-bench` & `scripts/bench.sh`), `pprof` profiling + Raft event-loop batching optimization (+294.8% write throughput vs. earlier unbatched version, 4.01x lower p50 latency), and 24-scenario benchmark matrix in `docs/BENCHMARKS.md`.
 - Phase 12: Multi-stage distroless `Dockerfile` (`CGO_ENABLED=0`, `nonroot`), 3-node and 5-node Docker Compose topologies with Prometheus & Grafana dashboarding, `scripts/chaos-docker.sh`, narrated `scripts/demo.sh` (`make demo`), and GitHub Actions CI pipeline.
-- Phase 13: Complete repository documentation (`README.md` with Mermaid architecture/sequence diagrams and limitations), 9 ADRs (`docs/DESIGN_DECISIONS.md`), 45 technical interview Q&As (`docs/INTERVIEW_PREP.md`), and benchmark-verified `RESUME_BULLETS.md`.
+- Phase 13: Complete repository documentation (`README.md` with Mermaid architecture/sequence diagrams and limitations) and 9 ADRs (`docs/DESIGN_DECISIONS.md`).
 - Phase 14: Review fixes — anchored `.gitignore` binaries to `/`; stale `InstallSnapshot` & `applyWorker` snapshot guards; fail-stop Raft on storage failures (`ErrStorageFailure`); thread-safe concurrent client write serialization (`pkg/client`); `--client-peers` for populated `LeaderHint.LeaderClientAddr`; separate `raft_rpc_timeout` (120 ms); passive learner boot when `--bootstrap=false`; min-heap O(log C) KV dedup expiration; honest `fsync=batch` documentation; `go mod tidy` & stale `doc.go` cleanup.
 - Robustness Fixes (`fix/robustness`, Phases 0–7):
   - Byte-bounded `AppendEntries` batches (`max_append_bytes = 1 MiB`), derived client/peer gRPC message limits, `raft_append_timeout` (`2 s`), and rate-limited peer append failure warnings.
@@ -54,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - RaftKV 2.0 Phase 10 (`feat/raftkv-2.0`):
   - Added Kubernetes StatefulSet, headless/client Services, PodDisruptionBudget, ConfigMap, Secrets template, and Kustomization (`deploy/k8s/`), Helm chart (`deploy/helm/raftkv/`), and `docs/OPERATIONS.md`.
 - RaftKV 2.0 Phase 11 (`feat/raftkv-2.0`):
-  - Added CLI subcommands (`verify-backup`, `storage-stats`, `snapshot-status`, `health`, `replication-status`, `diagnostics`), Go SDK examples (`pkg/client/example_test.go`), ADRs 10–15 (`docs/DESIGN_DECISIONS.md`), and updated `README.md`, `ARCHITECTURE.md`, `ROADMAP_2.0.md`, `RESUME_BULLETS.md`, `PROGRESS.md`, and `CHANGELOG.md`.
+  - Added CLI subcommands (`verify-backup`, `storage-stats`, `snapshot-status`, `health`, `replication-status`, `diagnostics`), Go SDK examples (`pkg/client/example_test.go`), ADRs 10–15 (`docs/DESIGN_DECISIONS.md`), and updated `README.md`, `ARCHITECTURE.md`, `ROADMAP_2.0.md`, and `CHANGELOG.md`.
 - Hardening Audit (`feat/raftkv-production-hardening`):
   - Fixed `CheckQuorum` false step-downs via non-blocking `rpcRespCh` drain before quorum check and bounded one-in-flight keepalive heartbeats during large `AppendEntries` RPCs; added `InstallSnapshot` fallback when unconfirmed `AppendEntries` probes time out repeatedly (`TestUnconfirmedAppendTimeoutFallsBackToInstallSnapshot`).
   - Eliminated multi-MB replication stalls via single-allocation `wal.EncodeEntryRecord` CRC computation and `4 MiB`/`8 MiB` HTTP/2 flow-control windows; exposed `NodeRuntime.AppliedIndex()` and fixed port reservation/state-machine wait races across `test/integration`.
@@ -67,6 +67,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Final Release Engineering (`feat/raftkv-production-hardening`):
   - Added tag/manual-gated multi-arch GHCR container workflow `.github/workflows/release-docker.yml` (`ghcr.io/roohi147/raftkv:2.0.0`) and multi-platform `BUILDPLATFORM` support in `deploy/docker/Dockerfile`.
   - Replaced silent optional benchmark suppression in `scripts/demo.sh` with explicit `[ OK ]`/`[WARN]` preload reporting.
-  - Added modular failure-and-recovery demonstration scripts under `demos/leader-failure/`, `docs/DEMO_GUIDE.md`, and `docs/DEMO_RECORDING_SCRIPT.md`.
-  - Added `docs/INTERVIEW_PREPARATION.md` (Raft, WAL, LSM, Snapshot internals, 4 codebase case studies, 75 Q&As), `docs/RELEASE_NOTES_v2.0.0.md`, and `docs/FINAL_RELEASE_CHECKLIST.md`.
-  - Removed internal prompt/resume files (`PROMPT.md`, `RESUME_BULLETS.md`) and stale references prior to public GitHub publication.
+  - Added modular failure-and-recovery demonstration scripts under `demos/leader-failure/` and `docs/DEMO_GUIDE.md`.
+  - Added `docs/RELEASE_NOTES_v2.0.0.md`, marked all `.sh` scripts executable (`100755`) in Git with LF endings (`.gitattributes`), updated `scripts/bench-v2.sh` to benchmark against real `ext4` disk (`/var/tmp`), and removed internal prompt/resume/interview-prep files before public release.

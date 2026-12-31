@@ -39,7 +39,7 @@ All checks below ran on the release branch (`feat/raftkv-production-hardening`) 
 ## Known Limitations & Deployment Status
 
 - **Single Consensus Group:** RaftKV runs a single Raft group (no Multi-Raft sharding or cross-shard 2PC); no leader leases or follower reads (`ReadIndex` verifies quorum).
-- **Single-Host Benchmark Caveat:** Benchmark telemetry in [docs/BENCHMARKS.md](./BENCHMARKS.md) and [docs/benchmark-results/](./benchmark-results/) ran on one host over `127.0.0.1` loopback TCP under WSL2 Ubuntu and must not be extrapolated into multi-AZ production guarantees.
+- **Single-Host Benchmark Caveat:** Real-disk benchmark telemetry in [docs/BENCHMARKS.md](./BENCHMARKS.md) and [docs/benchmark-results/](./benchmark-results/) ran on `/var/tmp` (`ext4` on `/dev/sdd`) over `127.0.0.1` loopback TCP under WSL2 Ubuntu and must not be extrapolated into multi-AZ production guarantees.
 - **Orchestrator Verification Status:** YAML/JSON manifests (`deploy/compose/`, `deploy/k8s/`, `deploy/prometheus/`, `deploy/grafana/`) and config tags were validated offline, whereas live Docker container smoke tests (`docker`), `helm lint` / `helm template`, and live Kubernetes StatefulSet scheduling (`kubectl`) were **not executed** on the build host because those daemon/CLI tools were unavailable.
 
 ---
