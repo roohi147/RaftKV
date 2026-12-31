@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +21,7 @@ import (
 	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/security"
+	"github.com/roohi147/raftkv/internal/testutil"
 )
 
 func TestSecurityRBACTokenRotationRateLimitAndAdminHTTP(t *testing.T) {
@@ -48,10 +48,7 @@ func TestSecurityRBACTokenRotationRateLimitAndAdminHTTP(t *testing.T) {
 	require.NoError(t, err)
 	auditLogger := security.NewAuditLogger(logger)
 
-	pLis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	raftAddr := pLis.Addr().String()
-	require.NoError(t, pLis.Close())
+	raftAddr := testutil.FreeAddr(t)
 
 	cfg := config.Default()
 	cfg.NodeID = "n1"

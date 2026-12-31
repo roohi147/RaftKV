@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"math/rand/v2"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/pkg/client"
 )
 
@@ -45,15 +45,6 @@ func testSeed(t *testing.T) int64 {
 	v := time.Now().UnixNano()
 	t.Logf("generated RAFTKV_SEED=%d", v)
 	return v
-}
-
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
-	return addr
 }
 
 func TestLinearizabilityModelRejectsStaleRead(t *testing.T) {
@@ -149,9 +140,9 @@ func verifyChaosLinearizabilityRun(t *testing.T, runIdx int, seed int64) {
 	clientAddrs := make(map[string]string, 3)
 	adminAddrs := make(map[string]string, 3)
 	for _, id := range ids {
-		realRaftAddrs[id] = freeAddr(t)
-		clientAddrs[id] = freeAddr(t)
-		adminAddrs[id] = freeAddr(t)
+		realRaftAddrs[id] = testutil.FreeAddr(t)
+		clientAddrs[id] = testutil.FreeAddr(t)
+		adminAddrs[id] = testutil.FreeAddr(t)
 	}
 
 	// Alternate chaos modes cleanly:

@@ -14,6 +14,7 @@ import (
 
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/server"
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/pkg/client"
 )
 
@@ -92,9 +93,9 @@ func TestObservabilityGracefulShutdownAndBackupRestore(t *testing.T) {
 
 	// Boot a brand-new standalone single-node cluster from the downloaded backup.
 	restDir := t.TempDir()
-	restRaft := freeLocalAddr(t)
-	restClient := freeLocalAddr(t)
-	restAdmin := freeLocalAddr(t)
+	restRaft := testutil.FreeAddr(t)
+	restClient := testutil.FreeAddr(t)
+	restAdmin := testutil.FreeAddr(t)
 	require.NoError(t, server.RestoreFromBackup(restDir, "restored-1", restRaft, backupPath))
 
 	restCfg := config.Config{

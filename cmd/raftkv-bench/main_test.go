@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"net"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,16 +11,8 @@ import (
 
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/server"
+	"github.com/roohi147/raftkv/internal/testutil"
 )
-
-func freeBenchAddr(t *testing.T) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
-	return addr
-}
 
 func TestParseFlagsValidation(t *testing.T) {
 	t.Parallel()
@@ -52,9 +43,9 @@ func TestParseFlagsValidation(t *testing.T) {
 func TestBenchSingleNodeMarkdownOutput(t *testing.T) {
 	t.Parallel()
 
-	raftAddr := freeBenchAddr(t)
-	clientAddr := freeBenchAddr(t)
-	adminAddr := freeBenchAddr(t)
+	raftAddr := testutil.FreeAddr(t)
+	clientAddr := testutil.FreeAddr(t)
+	adminAddr := testutil.FreeAddr(t)
 
 	cfg := config.Config{
 		NodeID:                  "n1",

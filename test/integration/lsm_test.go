@@ -12,6 +12,7 @@ import (
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/raft"
 	"github.com/roohi147/raftkv/internal/server"
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/pkg/client"
 )
 
@@ -22,7 +23,7 @@ func TestLSMEngineClusterRestartCompactionAndBackupRestore(t *testing.T) {
 	clientAddrs := make(map[string]string, n)
 	adminAddrs := make(map[string]string, n)
 	peers := make([]string, n)
-	reserved := reserveLocalAddrs(t, n*2)
+	reserved := testutil.FreeAddrs(t, n*2)
 	for i, id := range ids {
 		raftAddrs[id] = reserved[i*2]
 		clientAddrs[id] = reserved[i*2+1]

@@ -650,7 +650,7 @@ func (p *throttledTCPProxy) handleConn(src net.Conn) {
 	copyWg.Wait()
 }
 
-// TestSlowSnapshotOver1SecCompletes reproduces the Phase 2 bug: a 4 MiB snapshot over real
+// TestSlowSnapshotOver1SecCompletes reproduces a snapshot timeout bug: a 4 MiB snapshot over real
 // GRPCTransport throttled to >1.5s fails under the old 1s total timeout and retries forever.
 func TestSlowSnapshotOver1SecCompletes(t *testing.T) {
 	t.Parallel()
@@ -814,7 +814,7 @@ func (s *slowInstallTransport) SendAppendEntries(ctx context.Context, peerID str
 	return resp, err
 }
 
-// TestLeaderStaysLeaderDuringSlowSnapshot reproduces the Phase 2 CheckQuorum / election bug:
+// TestLeaderStaysLeaderDuringSlowSnapshot reproduces a CheckQuorum / election bug:
 // with n3 down, while n1 sends a slow snapshot to n2 (> ElectionTimeoutMax), replicateToPeer
 // used to stop sending heartbeats to n2, causing n1 to lose quorum and step down.
 func TestLeaderStaysLeaderDuringSlowSnapshot(t *testing.T) {

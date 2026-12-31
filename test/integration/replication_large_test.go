@@ -15,6 +15,7 @@ import (
 
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/server"
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/pkg/client"
 )
 
@@ -28,7 +29,7 @@ func buildLargeTestCluster(t *testing.T, maxKeyBytes, maxValueBytes int) *testCl
 	adminAddrs := make(map[string]string, n)
 	peers := make([]string, n)
 
-	reserved := reserveLocalAddrs(t, n*2)
+	reserved := testutil.FreeAddrs(t, n*2)
 	for i := range n {
 		id := fmt.Sprintf("n%d", i+1)
 		ids[i] = id

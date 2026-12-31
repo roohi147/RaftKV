@@ -15,6 +15,7 @@ import (
 	"github.com/roohi147/raftkv/internal/raft"
 	"github.com/roohi147/raftkv/internal/snapshot"
 	"github.com/roohi147/raftkv/internal/storage"
+	"github.com/roohi147/raftkv/internal/testutil"
 )
 
 type slowSnapshotEngine struct {
@@ -57,9 +58,9 @@ func TestBackgroundSnapshotDoesNotBlockApplyLoop(t *testing.T) {
 	store, err := kv.NewStoreWithEngine(slowEng)
 	require.NoError(t, err)
 
-	raftAddr := freeRuntimeAddr(t)
-	clientAddr := freeRuntimeAddr(t)
-	adminAddr := freeRuntimeAddr(t)
+	raftAddr := testutil.FreeAddr(t)
+	clientAddr := testutil.FreeAddr(t)
+	adminAddr := testutil.FreeAddr(t)
 	cfg := config.Default()
 	cfg.NodeID = "n1"
 	cfg.RaftAddr = raftAddr
@@ -159,12 +160,12 @@ func TestSnapshotBackgroundStopCancellationNoHangNoLeak(t *testing.T) {
 	store, err := kv.NewStoreWithEngine(slowEng)
 	require.NoError(t, err)
 
-	raftAddr := freeRuntimeAddr(t)
+	raftAddr := testutil.FreeAddr(t)
 	cfg := config.Default()
 	cfg.NodeID = "n1"
 	cfg.RaftAddr = raftAddr
-	cfg.ClientAddr = freeRuntimeAddr(t)
-	cfg.AdminAddr = freeRuntimeAddr(t)
+	cfg.ClientAddr = testutil.FreeAddr(t)
+	cfg.AdminAddr = testutil.FreeAddr(t)
 	cfg.Peers = []string{"n1=" + raftAddr}
 	cfg.DataDir = filepath.Join(t.TempDir(), "n1")
 	cfg.Bootstrap = true

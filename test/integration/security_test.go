@@ -26,6 +26,7 @@ import (
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/security"
 	"github.com/roohi147/raftkv/internal/server"
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/pkg/client"
 )
 
@@ -86,9 +87,9 @@ func TestSecureThreeNodeClusterMTLSAndAuth(t *testing.T) {
 	adminAddrs := make(map[string]string, 3)
 	peers := make([]string, 3)
 	for i, id := range ids {
-		raftAddrs[id] = freeLocalAddr(t)
-		clientAddrs[id] = freeLocalAddr(t)
-		adminAddrs[id] = freeLocalAddr(t)
+		raftAddrs[id] = testutil.FreeAddr(t)
+		clientAddrs[id] = testutil.FreeAddr(t)
+		adminAddrs[id] = testutil.FreeAddr(t)
 		peers[i] = fmt.Sprintf("%s=%s", id, raftAddrs[id])
 	}
 

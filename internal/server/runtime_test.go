@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"net"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -22,17 +21,9 @@ import (
 	"github.com/roohi147/raftkv/internal/kv"
 	"github.com/roohi147/raftkv/internal/raft"
 	"github.com/roohi147/raftkv/internal/snapshot"
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/internal/wal"
 )
-
-func freeRuntimeAddr(t *testing.T) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
-	return addr
-}
 
 func TestHandleApplyMsgIgnoresStaleSnapshot(t *testing.T) {
 	t.Parallel()
@@ -100,9 +91,9 @@ func TestLeaderHintPopulatedFromClientPeersConfig(t *testing.T) {
 	clientAddrs := make(map[string]string, 3)
 	adminAddrs := make(map[string]string, 3)
 	for _, id := range ids {
-		raftAddrs[id] = freeRuntimeAddr(t)
-		clientAddrs[id] = freeRuntimeAddr(t)
-		adminAddrs[id] = freeRuntimeAddr(t)
+		raftAddrs[id] = testutil.FreeAddr(t)
+		clientAddrs[id] = testutil.FreeAddr(t)
+		adminAddrs[id] = testutil.FreeAddr(t)
 	}
 	peersCSV := fmt.Sprintf("n1=%s,n2=%s,n3=%s", raftAddrs["n1"], raftAddrs["n2"], raftAddrs["n3"])
 	clientPeersCSV := fmt.Sprintf("n1=%s,n2=%s,n3=%s", clientAddrs["n1"], clientAddrs["n2"], clientAddrs["n3"])
@@ -184,9 +175,9 @@ func TestLeaderHintPopulatedFromClientPeersConfig(t *testing.T) {
 
 func TestNonBootstrapNodeStartsPassiveUntilJoined(t *testing.T) {
 	// Single fresh node with --bootstrap=false must start as non-voting learner and NOT self-elect.
-	rAddr := freeRuntimeAddr(t)
-	cAddr := freeRuntimeAddr(t)
-	aAddr := freeRuntimeAddr(t)
+	rAddr := testutil.FreeAddr(t)
+	cAddr := testutil.FreeAddr(t)
+	aAddr := testutil.FreeAddr(t)
 	dataDir := t.TempDir()
 
 	cfg, err := config.Load([]string{
@@ -221,9 +212,9 @@ func TestNonBootstrapNodeStartsPassiveUntilJoined(t *testing.T) {
 }
 
 func TestMeasureApplyWorkerDelayDuringSnapshot(t *testing.T) {
-	rAddr := freeRuntimeAddr(t)
-	cAddr := freeRuntimeAddr(t)
-	aAddr := freeRuntimeAddr(t)
+	rAddr := testutil.FreeAddr(t)
+	cAddr := testutil.FreeAddr(t)
+	aAddr := testutil.FreeAddr(t)
 	dataDir := t.TempDir()
 
 	cfg, err := config.Load([]string{
@@ -307,9 +298,9 @@ func TestMeasureApplyWorkerDelayDuringSnapshot(t *testing.T) {
 }
 
 func TestManualSnapshotAndBackupConsistentUnderConcurrentCAS(t *testing.T) {
-	rAddr := freeRuntimeAddr(t)
-	cAddr := freeRuntimeAddr(t)
-	aAddr := freeRuntimeAddr(t)
+	rAddr := testutil.FreeAddr(t)
+	cAddr := testutil.FreeAddr(t)
+	aAddr := testutil.FreeAddr(t)
 	dataDir := t.TempDir()
 
 	cfg, err := config.Load([]string{

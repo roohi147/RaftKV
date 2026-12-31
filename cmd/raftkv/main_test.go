@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net"
 	"path/filepath"
 	"testing"
 	"time"
@@ -13,23 +12,15 @@ import (
 
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/server"
+	"github.com/roohi147/raftkv/internal/testutil"
 )
-
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
-	return addr
-}
 
 func TestCLISingleNodeRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	raftAddr := freeAddr(t)
-	clientAddr := freeAddr(t)
-	adminAddr := freeAddr(t)
+	raftAddr := testutil.FreeAddr(t)
+	clientAddr := testutil.FreeAddr(t)
+	adminAddr := testutil.FreeAddr(t)
 
 	cfg := config.Config{
 		NodeID:                  "n1",
@@ -143,7 +134,7 @@ func TestCLISingleNodeRoundTrip(t *testing.T) {
 	_, err = runCLI("members")
 	require.NoError(t, err)
 
-	// Phase 11 operational subcommands.
+	// Operational subcommands.
 	out, err = runCLI("health")
 	require.NoError(t, err)
 	var healthJSON map[string]any

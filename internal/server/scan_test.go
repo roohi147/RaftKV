@@ -15,6 +15,7 @@ import (
 	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/kv"
+	"github.com/roohi147/raftkv/internal/testutil"
 )
 
 func TestScanTokenCodecAndValidation(t *testing.T) {
@@ -52,9 +53,9 @@ func decodeScanTokenErr(s string) error {
 
 func startSingleNodeRuntime(t *testing.T, engine string) *NodeRuntime {
 	t.Helper()
-	raftAddr := freeRuntimeAddr(t)
-	clientAddr := freeRuntimeAddr(t)
-	adminAddr := freeRuntimeAddr(t)
+	raftAddr := testutil.FreeAddr(t)
+	clientAddr := testutil.FreeAddr(t)
+	adminAddr := testutil.FreeAddr(t)
 
 	cfg := config.Default()
 	cfg.NodeID = "n1"

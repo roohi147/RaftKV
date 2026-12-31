@@ -735,7 +735,7 @@ func syncPathDir(dir string) error {
 	return closeErr
 }
 
-// DecodeSSTableBlockForFuzz exposes block decoding for native fuzz testing (Phase 8 / Phase 1).
+// DecodeSSTableBlockForFuzz exposes block decoding for native fuzz testing.
 func DecodeSSTableBlockForFuzz(raw []byte) error {
 	_, err := decodeDataBlock(raw)
 	return err

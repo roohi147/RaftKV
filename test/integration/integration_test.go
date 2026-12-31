@@ -3,7 +3,6 @@ package integration_test
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -19,32 +18,12 @@ import (
 	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/server"
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/pkg/client"
 )
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
-}
-
-func reserveLocalAddrs(t *testing.T, count int) []string {
-	t.Helper()
-	listeners := make([]net.Listener, 0, count)
-	addrs := make([]string, 0, count)
-	for range count {
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		listeners = append(listeners, lis)
-		addrs = append(addrs, lis.Addr().String())
-	}
-	for _, lis := range listeners {
-		require.NoError(t, lis.Close())
-	}
-	return addrs
-}
-
-func freeLocalAddr(t *testing.T) string {
-	t.Helper()
-	return reserveLocalAddrs(t, 1)[0]
 }
 
 type testCluster struct {
@@ -68,7 +47,7 @@ func startLocalCluster(t *testing.T) *testCluster {
 	adminAddrs := make(map[string]string, n)
 	peers := make([]string, n)
 
-	reserved := reserveLocalAddrs(t, n*2)
+	reserved := testutil.FreeAddrs(t, n*2)
 	for i := range n {
 		id := fmt.Sprintf("n%d", i+1)
 		ids[i] = id
@@ -380,7 +359,7 @@ func TestAdminMembershipAndTransferOverGRPC(t *testing.T) {
 	require.Equal(t, target, newLeader)
 
 	// Add a non-voting learner peer entry via AdminService, then remove it cleanly.
-	members, err := cl.AddNode(ctx, "learner-4", freeLocalAddr(t), true)
+	members, err := cl.AddNode(ctx, "learner-4", testutil.FreeAddr(t), true)
 	require.NoError(t, err)
 	require.Len(t, members, 4)
 

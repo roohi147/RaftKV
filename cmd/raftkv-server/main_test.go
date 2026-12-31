@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -18,6 +17,7 @@ import (
 	"github.com/roohi147/raftkv/internal/config"
 	"github.com/roohi147/raftkv/internal/raft"
 	"github.com/roohi147/raftkv/internal/server"
+	"github.com/roohi147/raftkv/internal/testutil"
 )
 
 func TestMain(m *testing.M) {
@@ -74,19 +74,10 @@ func TestExecuteExitCodeOnError(t *testing.T) {
 	require.Contains(t, errBuf.String(), "raftkv-server:")
 }
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
-	return addr
-}
-
 func TestAwaitShutdownRealRuntimeOnSignal(t *testing.T) {
 	t.Parallel()
 
-	raftAddr := freeAddr(t)
+	raftAddr := testutil.FreeAddr(t)
 	cfg := config.Default()
 	cfg.NodeID = "n1"
 	cfg.RaftAddr = raftAddr

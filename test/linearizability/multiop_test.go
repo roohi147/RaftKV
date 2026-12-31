@@ -13,6 +13,7 @@ import (
 	"github.com/anishathalye/porcupine"
 	"github.com/stretchr/testify/require"
 
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/pkg/client"
 )
 
@@ -330,9 +331,9 @@ func runMultiKeyChaos(t *testing.T, seed int64, useDelayPartition bool) {
 	clientAddrs := make(map[string]string, 3)
 	adminAddrs := make(map[string]string, 3)
 	for _, id := range ids {
-		realRaftAddrs[id] = freeAddr(t)
-		clientAddrs[id] = freeAddr(t)
-		adminAddrs[id] = freeAddr(t)
+		realRaftAddrs[id] = testutil.FreeAddr(t)
+		clientAddrs[id] = testutil.FreeAddr(t)
+		adminAddrs[id] = testutil.FreeAddr(t)
 	}
 
 	var mesh *tcpProxyMesh

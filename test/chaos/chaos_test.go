@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +21,7 @@ import (
 	"github.com/roohi147/raftkv/internal/raft"
 	"github.com/roohi147/raftkv/internal/server"
 	"github.com/roohi147/raftkv/internal/snapshot"
+	"github.com/roohi147/raftkv/internal/testutil"
 	"github.com/roohi147/raftkv/internal/transport"
 	"github.com/roohi147/raftkv/internal/wal"
 	"github.com/roohi147/raftkv/pkg/client"
@@ -404,15 +404,6 @@ func TestChaosSimNetChurn30s(t *testing.T) {
 	}, 5*time.Second, 25*time.Millisecond, "RAFTKV_SEED=%d", seed)
 }
 
-func freeChaosAddr(t *testing.T) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
-	return addr
-}
-
 func TestChaosRealClusterCrashAndSnapshot(t *testing.T) {
 	t.Parallel()
 	seed := testSeed(t)
@@ -423,9 +414,9 @@ func TestChaosRealClusterCrashAndSnapshot(t *testing.T) {
 	adminAddrs := make(map[string]string, 3)
 	peers := make([]string, 3)
 	for i, id := range ids {
-		raftAddrs[id] = freeChaosAddr(t)
-		clientAddrs[id] = freeChaosAddr(t)
-		adminAddrs[id] = freeChaosAddr(t)
+		raftAddrs[id] = testutil.FreeAddr(t)
+		clientAddrs[id] = testutil.FreeAddr(t)
+		adminAddrs[id] = testutil.FreeAddr(t)
 		peers[i] = fmt.Sprintf("%s=%s", id, raftAddrs[id])
 	}
 

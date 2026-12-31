@@ -66,7 +66,7 @@ func NewAdminServer(opts AdminOptions) (*AdminServer, error) {
 		metricsHdl = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
-			if _, err := w.Write([]byte("# metrics wired in Phase 10\n")); err != nil {
+			if _, err := w.Write([]byte("# metrics handler not configured\n")); err != nil {
 				return
 			}
 		})

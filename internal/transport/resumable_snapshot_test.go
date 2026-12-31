@@ -5,7 +5,6 @@ import (
 	"context"
 	"hash/crc32"
 	"io"
-	"net"
 	"testing"
 	"time"
 
@@ -16,21 +15,13 @@ import (
 	"google.golang.org/grpc/status"
 
 	raftkvv1 "github.com/roohi147/raftkv/gen/raftkv/v1"
+	"github.com/roohi147/raftkv/internal/testutil"
 )
-
-func freeGRPCAddr(t *testing.T) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
-	return addr
-}
 
 func TestGRPCResumableInstallSnapshotAcrossInterruptionAndRestart(t *testing.T) {
 	stagingDir := t.TempDir()
-	followerAddr := freeGRPCAddr(t)
-	leaderAddr := freeGRPCAddr(t)
+	followerAddr := testutil.FreeAddr(t)
+	leaderAddr := testutil.FreeAddr(t)
 
 	payload := bytes.Repeat([]byte("resumable-snapshot-chunk-"), 10240) // 256,000 bytes (~4x 64 KiB chunks)
 	totalCRC := crc32.Checksum(payload, transportCastagnoli)
