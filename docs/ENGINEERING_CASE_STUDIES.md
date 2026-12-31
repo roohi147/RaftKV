@@ -1,6 +1,6 @@
 # RaftKV Engineering Case Studies
 
-This document walks through three real defects uncovered and fixed during the RaftKV hardening audit on `feat/raftkv-production-hardening`, linking symptoms directly to Raft/storage invariants and regression tests.
+This document walks through three real defects uncovered and fixed while hardening RaftKV, linking symptoms directly to Raft/storage invariants and regression tests.
 
 ---
 

@@ -1,14 +1,14 @@
-# Large-State Benchmark (before-df85f38): 64 MiB KV state (128 x 512 KiB), 3 nodes on /var/tmp, snapshot_threshold=1500, 8 clients, 128 B writes, fsync=always
+# Large-State Benchmark (before-bcf5199): 64 MiB KV state (128 x 512 KiB), 3 nodes on /var/tmp, snapshot_threshold=1500, 8 clients, 128 B writes, fsync=always
 Preloaded 128 keys x 524288 bytes (64.0 MiB)
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| before-df85f38-run1 | 1024 | 0 | 102.4 | 26.09 | 71.23 | 184.70 | 5959.68 |
+| before-bcf5199-run1 | 1024 | 0 | 102.4 | 26.09 | 71.23 | 184.70 | 5959.68 |
 run=1 leader_changes_delta=3 retained_snap_files=3
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| before-df85f38-run2 | 813 | 0 | 81.3 | 17.61 | 51.33 | 121.79 | 7958.53 |
+| before-bcf5199-run2 | 813 | 0 | 81.3 | 17.61 | 51.33 | 121.79 | 7958.53 |
 run=2 leader_changes_delta=3 retained_snap_files=6
 | Scenario | Ops | Errors | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| before-df85f38-run3 | 1533 | 0 | 153.3 | 22.53 | 48.70 | 378.88 | 4452.35 |
+| before-bcf5199-run3 | 1533 | 0 | 153.3 | 22.53 | 48.70 | 378.88 | 4452.35 |
 run=3 leader_changes_delta=6 retained_snap_files=6

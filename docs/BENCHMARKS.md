@@ -11,11 +11,11 @@
 > [!NOTE]
 > **Single-Machine Localhost & `/tmp` (`tmpfs`) vs `/var/tmp` (`ext4`) Caveat:** All cluster nodes and client workers ran on one physical machine over `127.0.0.1` loopback TCP.
 > - **Hardening Audit Re-Runs ([docs/benchmark-results/](./benchmark-results/))** used **`/var/tmp` (`ext4` on `/dev/sdd`)** via `scripts/bench-v2.sh` so `fsync=always` hits real filesystem barriers (`p50 ~24 ms` on `MemoryEngine`, `~81 ms` on dual-WAL `LSMEngine`).
-> - **Historical Phase 11 Matrix & Pre-Hardening 2.0 Workloads ([docs/bench/](./bench/))** used WSL2 `/tmp` (which mounts **`tmpfs` RAM**, where `fsync` skips physical disk barriers), except `large_state_before.txt`, `large_state_after.txt`, `scale_verification.txt`, and `scale_250mb.txt`, which ran on `/var/tmp`. Do not cite `/tmp` `tmpfs` throughput as disk-backed durability throughput, and do not extrapolate single-host WSL2 numbers to multi-AZ clusters.
+> - **Historical Matrix & Pre-Hardening 2.0 Workloads ([docs/bench/](./bench/))** used WSL2 `/tmp` (which mounts **`tmpfs` RAM**, where `fsync` skips physical disk barriers), except `large_state_before.txt`, `large_state_after.txt`, `scale_verification.txt`, and `scale_250mb.txt`, which ran on `/var/tmp`. Do not cite `/tmp` `tmpfs` throughput as disk-backed durability throughput, and do not extrapolate single-host WSL2 numbers to multi-AZ clusters.
 
 ---
 
-## Profiling & Measured Optimization (`pprof`, Phase 11)
+## Profiling & Measured Optimization (`pprof`)
 
 ### Bottleneck Identified
 
@@ -44,14 +44,14 @@ Implemented non-blocking FIFO-preserving inbound coalescing (`Node.dispatchInbou
 
 ---
 
-## Large-State Snapshot Benchmark (Before `df85f38` vs. After Fixes, 3 Runs Each)
+## Large-State Snapshot Benchmark (Before `bcf5199` vs. After Fixes, 3 Runs Each)
 
 Measured on a 3-node cluster on `/var/tmp` (`/dev/sdd` ext4) preloaded with **64 MiB** of state (`128 × 512 KiB` keys untouched during measurement), `--snapshot-threshold=1500`, `8` concurrent writers, `128 B` values, `1s` warmup + `10s` measurement, `--fsync=always`. Raw logs: [large_state_before.txt](./bench/large_state_before.txt) and [large_state_after.txt](./bench/large_state_after.txt).
 
 | Version | Run 1–3 Throughput Median (Min–Max) | Errors | p50 Median (ms) | p99 Median (ms) | p99.9 Median (Min–Max, ms) | Leader Elections Observed (`leader_changes_delta` / 3) |
 |---|---:|---:|---:|---:|---:|---|
-| **Before (`df85f38`)** | **102.4** (81.3–153.3) | 0 | 22.53 (17.61–26.09) | 184.70 (121.79–378.88) | **5,959.68** (4,452.35–7,958.53) | 1, 1, 2 per run |
-| **After (`fix/robustness`)** | **170.0** (163.5–233.3) | 0 | 21.61 (21.09–21.66) | 136.19 (90.17–264.96) | **3,137.53** (1,809.41–4,472.83) | 1, 0, 1 per run |
+| **Before (`bcf5199`)** | **102.4** (81.3–153.3) | 0 | 22.53 (17.61–26.09) | 184.70 (121.79–378.88) | **5,959.68** (4,452.35–7,958.53) | 1, 1, 2 per run |
+| **After (snapshot offload)** | **170.0** (163.5–233.3) | 0 | 21.61 (21.09–21.66) | 136.19 (90.17–264.96) | **3,137.53** (1,809.41–4,472.83) | 1, 0, 1 per run |
 
 *(Why does tail latency still spike under continuous writes? `applyWorker` encodes & waits synchronously on periodic snapshots, blocking subsequent applies on that node, and flushing a 64 MiB snapshot + `fsync()` on `/dev/sdd` competes with concurrent `WAL` `fsync=always` writes on the same virtual disk.)*
 
@@ -64,7 +64,7 @@ Measured on a 3-node cluster on `/var/tmp` (`/dev/sdd` ext4) preloaded with **64
 
 ## Full Benchmark Matrix (24 Scenarios × 3 Runs: Median and Min–Max Range)
 
-Measured on `fix/robustness` with `16` concurrent clients, `1s` warmup + `3s` measurement per cell (`500` keys, loopback gRPC). Raw run tables: [matrix_run1.txt](./bench/matrix_run1.txt), [matrix_run2.txt](./bench/matrix_run2.txt), [matrix_run3.txt](./bench/matrix_run3.txt).
+Measured with `16` concurrent clients, `1s` warmup + `3s` measurement per cell (`500` keys, loopback gRPC). Raw run tables: [matrix_run1.txt](./bench/matrix_run1.txt), [matrix_run2.txt](./bench/matrix_run2.txt), [matrix_run3.txt](./bench/matrix_run3.txt).
 
 | Scenario | Total Errors (3 runs) | Throughput Median (Min–Max ops/s) | p50 Median (Min–Max ms) | p95 Median (Min–Max ms) | p99 Median (Min–Max ms) | p99.9 Median (Min–Max ms) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -104,7 +104,7 @@ Measured on `fix/robustness` with `16` concurrent clients, `1s` warmup + `3s` me
 
 ## RaftKV 2.0 Baseline Matrix (`/tmp` `tmpfs` Note)
 
-The earlier Phase 9 baseline (`docs/bench/raftkv2_*.txt`) ran when `scripts/bench-v2.sh` defaulted to `/tmp` (`tmpfs` RAM). Because `tmpfs` omits real physical disk barriers, use the **`/var/tmp` (`ext4`) Real-Disk Hardening Benchmarks** below as the primary reference for durable `fsync=always` performance.
+The earlier baseline (`docs/bench/raftkv2_*.txt`) ran when `scripts/bench-v2.sh` defaulted to `/tmp` (`tmpfs` RAM). Because `tmpfs` omits real physical disk barriers, use the **`/var/tmp` (`ext4`) Real-Disk Hardening Benchmarks** below as the primary reference for durable `fsync=always` performance.
 
 ---
 

@@ -1,6 +1,4 @@
-# RaftKV v2.0.0 Release Notes (Draft)
-
-> **Status:** Draft prepared from `feat/raftkv-production-hardening` for user review prior to tagging `v2.0.0` or publishing container images.
+# RaftKV v2.0.0 Release Notes
 
 **Release Title:** `RaftKV v2.0.0 — Pluggable LSM Storage, Atomic Multi-Key Transactions & Hardened Raft Consensus`
 
@@ -25,12 +23,12 @@
 
 ## Verification Results
 
-All checks below ran on the release branch (`feat/raftkv-production-hardening`) on WSL2 Ubuntu (`go1.27.5`, `linux/amd64`):
+All checks below ran on WSL2 Ubuntu (`go1.27.5`, `linux/amd64`):
 
 - **Lint & Static Analysis:** `make lint` (`gofumpt -l .`, `golangci-lint run ./...`, `go vet ./...`) — **PASS (0 issues)**
 - **Builds:** `make build` (`amd64`) & `GOOS=linux GOARCH=arm64 go build ./cmd/...` — **PASS**
 - **Dependency Vulnerabilities:** `govulncheck ./...` (after upgrading `golang.org/x/net` to `v0.64.0`) — **PASS (`No vulnerabilities found.`)**
-- **Race-Enabled Tests:** `go test -race -count=1 ./...` — **PASS across all 18 packages with tests** (`goleak` clean)
+- **Race-Enabled Tests:** `go test -race -count=1 ./...` — **PASS across all packages with tests** (`goleak` clean)
 - **Linearizability & Chaos:** Multi-process `SIGKILL`, TCP partition & forwarding delay proxy, snapshots, and Porcupine single-key (20-run `-long-chaos`, `21,600` ops) + multi-key (`Put`/`Delete`/`Scan`/`ScanPrefix`/conditional `Txn`) checks — **PASS**
 - **End-to-End Failover Demos:** `make demo` (`scripts/demo.sh`) & `demos/leader-failure/run-all.sh` — **PASS**
 
@@ -59,6 +57,6 @@ helm upgrade --install raftkv deploy/helm/raftkv \
 
 ## Documentation
 
-- [README](../README.md) · [Portfolio Overview](./PORTFOLIO_OVERVIEW.md) · [Architecture](./ARCHITECTURE.md)
+- [README](../README.md) · [Architecture](./ARCHITECTURE.md)
 - [Engineering Case Studies](./ENGINEERING_CASE_STUDIES.md) · [Benchmarks](./BENCHMARKS.md) · [Operations](./OPERATIONS.md)
 - [Security](./SECURITY.md) · [Storage Engine](./STORAGE_ENGINE.md) · [Transactions](./TRANSACTIONS.md) · [Demo Guide](./DEMO_GUIDE.md)

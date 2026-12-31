@@ -6,7 +6,7 @@
 
 **RaftKV** is a fault-tolerant, strongly consistent (linearizable) distributed key-value database implemented in **Go** on a **from-scratch Raft consensus engine** faithful to Ongaro & Ousterhout's extended Raft paper (Figure 2) and Ongaro's PhD dissertation — backed by a pluggable `storage.Engine` supporting both an `O(1)` copy-on-write B-tree `MemoryEngine` and a custom disk-backed `LSMEngine`, ordered `Scan`/`ScanPrefix` queries, single-entry atomic multi-key transactions, lock-free snapshot capture, resumable `InstallSnapshot` streaming, dynamic RBAC/certificate rotation, and Kubernetes/Helm deployment manifests.
 
-> See [docs/PORTFOLIO_OVERVIEW.md](./docs/PORTFOLIO_OVERVIEW.md) for a concise engineering & release overview and [docs/ENGINEERING_CASE_STUDIES.md](./docs/ENGINEERING_CASE_STUDIES.md) for deep-dives into production-hardening bugs fixed during verification.
+> See [docs/ENGINEERING_CASE_STUDIES.md](./docs/ENGINEERING_CASE_STUDIES.md) for deep-dives into production-hardening bugs fixed during verification.
 
 ---
 
@@ -154,7 +154,7 @@ Precedence: **CLI flags > environment variables (`RAFTKV_*`) > YAML file (`--con
 
 ## Deployment Readiness
 
-Deployment artifacts are organized across [deploy/docker](./deploy/docker), [deploy/compose](./deploy/compose), [deploy/k8s](./deploy/k8s), [deploy/helm/raftkv](./deploy/helm/raftkv), [deploy/prometheus](./deploy/prometheus), and [deploy/grafana](./deploy/grafana). Verification status in this cycle:
+Deployment artifacts are organized across [deploy/docker](./deploy/docker), [deploy/compose](./deploy/compose), [deploy/k8s](./deploy/k8s), [deploy/helm/raftkv](./deploy/helm/raftkv), [deploy/prometheus](./deploy/prometheus), and [deploy/grafana](./deploy/grafana). Verification status:
 
 1. **Tested Live (Local Multi-Process):**
    - `make demo` (3-node binary cluster, 1,000 keys, `SIGKILL` failover, rejoin catch-up).
@@ -205,7 +205,7 @@ All benchmarks ran on **one machine** (Windows 11 + WSL2 Ubuntu `6.6.87.2-micros
 
 ## Testing Strategy & Release Verification
 
-- **All 18 Go packages with tests pass under `-race` and `goleak.VerifyTestMain`**, alongside `make lint` (`gofumpt`, `golangci-lint`, `go vet`), `make build`, `govulncheck ./...` (`No vulnerabilities found`), and `make demo`.
+- **All 19 Go packages with tests pass under `-race` and `goleak.VerifyTestMain`**, alongside `make lint` (`gofumpt`, `golangci-lint`, `go vet`), `make build`, `govulncheck ./...` (`No vulnerabilities found`), and `make demo`.
 - **Stress & Fault Injection:** `internal/raft` `-race -count=20` and `test/integration` `-race -count=3` passed; `test/linearizability` passed 20-run `-long-chaos` (21,600 single-key ops across `SIGKILL`, partitions, and snapshots) plus extended multi-key `Scan`/conditional `Txn`/delay/partition checks.
 - **Native Fuzzing:** 9 fuzz targets across WAL records, snapshot headers, staging metadata, SSTable blocks, sparse indexes, Bloom filters, manifests, commands, and scan tokens.
 
@@ -231,7 +231,6 @@ All benchmarks ran on **one machine** (Windows 11 + WSL2 Ubuntu `6.6.87.2-micros
 
 ## Documentation Index
 
-- [docs/PORTFOLIO_OVERVIEW.md](./docs/PORTFOLIO_OVERVIEW.md) — Executive summary, verified metrics, and deployment readiness
 - [docs/ENGINEERING_CASE_STUDIES.md](./docs/ENGINEERING_CASE_STUDIES.md) — Deep dives into real hardening bugs, root causes, and regression tests
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Component architecture, write path, `ReadIndex` read path, and crash-recovery flow
 - [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) — Charts, full workload matrices, profiling optimization, and raw telemetry caveats

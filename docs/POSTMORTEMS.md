@@ -1,6 +1,6 @@
 # RaftKV Engineering Postmortems (Bugs 1–3)
 
-This document records the postmortems for the three large-scale replication and snapshot defects fixed on `fix/robustness`, using only directly observed failures, code paths, and measured test/benchmark results.
+This document records the postmortems for the three large-scale replication and snapshot defects fixed in RaftKV, using only directly observed failures, code paths, and measured test/benchmark results.
 
 ---
 
@@ -52,7 +52,7 @@ With ~250 MB of state, an empty follower stayed at `applied_index = 0` for 30 s 
 - **Post-fix regression tests (`internal/raft/snapshot_test.go`):**
   - `TestSlowSnapshotOver1SecCompletes`, `TestStalledInstallSnapshotCancelledAndRetried`, `TestLeaderStaysLeaderDuringSlowSnapshot`, `TestInstallSnapshotInstallTimeoutPhase`, `TestInstallSnapshotCancelledOnStepDownRemoveAndStop`, `TestFollowerCatchesUpWhileWritesContinue`, and `TestOversizedSnapshotLogsClearError` all passed under `-race`.
 - **Full-scale real-binary check ([scale_250mb.txt](./bench/scale_250mb.txt)):** under default timeouts (`raft_rpc_timeout=120ms`, `snapshot_progress_timeout=10s`, `snapshot_install_timeout=60s`), an empty follower (`n3`) installed a **`250.0 MiB` snapshot** (`idx=505`) and converged (`follower_applied=506`, `leader_commit=506`) in **`21.246s`**.
-  - *(Note during Phase 7 testing, replacing `bytes.Buffer`'s power-of-2 growth in `GRPCTransport.InstallSnapshot` with exact-size chunk assembly also eliminated a 512 MiB allocation spike on 250+ MiB streams that caused Linux OOM kills on a 3.7 GiB VM.)*
+  - *(Replacing `bytes.Buffer`'s power-of-2 growth in `GRPCTransport.InstallSnapshot` with exact-size chunk assembly also eliminated a 512 MiB allocation spike on 250+ MiB streams that caused Linux OOM kills on a 3.7 GiB VM.)*
 
 ### Lesson
 Large transfers cannot share a fixed wall-clock RPC deadline with small heartbeats—use liveness/progress timeouts for streaming, keep control-plane heartbeats flowing alongside bulk transfers, and tie cancellation to ownership lifecycle (`stepDown`, `RemovePeer`, `Stop`).
@@ -62,7 +62,7 @@ Large transfers cannot share a fixed wall-clock RPC deadline with small heartbea
 ## Postmortem 3: Snapshots Block the Raft Event Loop
 
 ### Symptom
-When saving ~200 MB snapshots, the Raft leader dropped heartbeats long enough to lose leadership (`CheckQuorum` step-downs / extra leader elections) and caused ~1.1 s p99.9 write tail spikes. Under our 64 MiB large-state benchmark on `df85f38` ([large_state_before.txt](./bench/large_state_before.txt)), 3-run median write throughput dropped to **102.4 ops/s** with **p99.9 = 5,959.68 ms** (`4,452.35–7,958.53 ms`) and **1–2 leader elections** (`3–6` node `raft_leader_changes_total` increments) per 10 s run.
+When saving ~200 MB snapshots, the Raft leader dropped heartbeats long enough to lose leadership (`CheckQuorum` step-downs / extra leader elections) and caused ~1.1 s p99.9 write tail spikes. Under our 64 MiB large-state benchmark on `bcf5199` ([large_state_before.txt](./bench/large_state_before.txt)), 3-run median write throughput dropped to **102.4 ops/s** with **p99.9 = 5,959.68 ms** (`4,452.35–7,958.53 ms`) and **1–2 leader elections** (`3–6` node `raft_leader_changes_total` increments) per 10 s run.
 
 ### Root Cause
 1. `handleLocalSnapshot` and `handleInstallSnapshot` called `n.cfg.Storage.SaveSnapshot(snap)` **synchronously inside `Node.run()`**, blocking the single-goroutine Raft event loop while encoding, writing, and `fsync`ing hundreds of megabytes of snapshot data. No heartbeats, votes, or `AppendEntries` could be processed until disk I/O finished.
@@ -80,7 +80,7 @@ When saving ~200 MB snapshots, the Raft leader dropped heartbeats long enough to
 - **Post-fix regression tests (`internal/raft/snapshot_test.go`, `internal/server/runtime_test.go`):**
   - `TestLocalSnapshotDoesNotBlockLeaderLoop` and `TestInstallSnapshotDoesNotBlockFollowerLoop` (2 s blocked `SaveSnapshot` while commits & heartbeats continue in the same term), `TestLocalSnapshotSaveErrorKeepsLog`, `TestSnapshotCrashRecoveryAllStages`, and `TestStopDuringBackgroundSnapshotSaveNoHangNoLeak` all passed under `-race`.
 - **Full-scale 200 MiB save check ([scale_verification.txt](./bench/scale_verification.txt)):** saving a **`200.0 MiB`** snapshot (`8.113s` on `/var/tmp`) under default `300–600 ms` election timeouts completed with **`leader_changes_delta = 0`** (`leader=n2`, `term=2`).
-- **64 MiB continuous write benchmark (`df85f38` vs `after-fix`, 3 runs each on `/var/tmp`, `fsync=always`, `snapshot_threshold=1500`):**
+- **64 MiB continuous write benchmark (`bcf5199` vs `after-fix`, 3 runs each on `/var/tmp`, `fsync=always`, `snapshot_threshold=1500`):**
   - Median throughput improved from **`102.4 ops/s`** (`81.3–153.3`) to **`170.0 ops/s`** (`163.5–233.3`, **+66.0%**).
   - Median p99.9 latency improved from **`5,959.68 ms`** (`4,452.35–7,958.53`) to **`3,137.53 ms`** (`1,809.41–4,472.83`, **-47.4%**).
   - **Honest remaining bottleneck:** under continuous writes on a single shared virtual disk, `applyWorker` still blocks subsequent applies while encoding & awaiting periodic `SaveSnapshot` (`TestMeasureApplyWorkerDelayDuringSnapshot`), and concurrent WAL `fsync=always` flushes compete with large snapshot writes for the same disk queue (`1` election still occurred in 2 of 3 continuous-write runs).
