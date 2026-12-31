@@ -158,15 +158,20 @@ Precedence: **CLI flags > environment variables (`RAFTKV_*`) > YAML file (`--con
 
 Deployment artifacts are organized across [deploy/docker](./deploy/docker), [deploy/compose](./deploy/compose), [deploy/k8s](./deploy/k8s), [deploy/helm/raftkv](./deploy/helm/raftkv), [deploy/prometheus](./deploy/prometheus), and [deploy/grafana](./deploy/grafana). Verification status:
 
-1. **Tested Live (Local Multi-Process):**
-   - `make demo` (3-node binary cluster, 1,000 keys, `SIGKILL` failover, rejoin catch-up).
+1. **Tested Live:**
+   - `make demo` (local multi-process 3-node cluster, 1,000 keys, `SIGKILL` failover, rejoin catch-up).
    - `test/linearizability` (real child processes, `SIGKILL`, TCP partition & delay proxy, snapshots, Porcupine model checks).
-   - `scripts/bench-v2.sh` (3-node & 5-node local clusters, `/readyz` checks, `/metrics` scraping, restart recovery).
+   - `scripts/bench-v2.sh` (local multi-process 3-node & 5-node clusters, `/readyz` checks, `/metrics` scraping, restart recovery).
+   - **3-node Docker Compose + Prometheus/Grafana (`deploy/compose/docker-compose.3node.yml`):** Tested on one laptop (`scripts/chaos-docker.sh`): 4 container kills and 1 network disconnect over 40 s, `100/100` keys correct, `0` errors in `25,159` operations ([docker-chaos.txt](./docs/verification/docker-chaos.txt)); leader failed over from `n1` (term 1) to `n3` (term 2) ([docker-chaos-leader.txt](./docs/verification/docker-chaos-leader.txt)); all 3 Prometheus targets `up` and Grafana dashboard live.
+
+     ![Grafana dashboard for the 3-node Docker Compose cluster during chaos](./docs/images/grafana-dashboard.png)
+
+   - **Helm chart on Kubernetes (`deploy/helm/raftkv`):** `helm lint` and `helm template` passed; tested on a local `kind` cluster with TLS and auth disabled (`--set tls.enabled=false --set tls.insecureDev=true --set auth.enabled=false`), 3/3 StatefulSet pods ready, and `hello` = `world` preserved right after force-deleting leader pod `raftkv-1` (term 1 -> term 2, new leader `raftkv-0`) and after recovery to 3/3 ready ([helm-kind.txt](./docs/verification/helm-kind.txt)).
 2. **Statically Validated:**
    - 18 YAML manifests (`deploy/compose/*.yml`, `deploy/k8s/*.yaml`, `deploy/prometheus/*.yml`, `deploy/grafana/provisioning/**/*.yml`, `deploy/helm/raftkv/Chart.yaml`, `values.yaml`) parsed via PyYAML `safe_load_all`.
    - `deploy/grafana/dashboard.json` (11 panels) parsed as valid JSON; `deploy/k8s/configmap.yaml` keys verified against `internal/config/config.go` struct tags.
-3. **Not Yet Executed in a Live Orchestrator:**
-   - The Docker Desktop daemon was not running on the Windows host (`//./pipe/docker_engine` unavailable), `helm` was not installed, and no live `kubectl` cluster context was configured, so live multi-container Docker Compose chaos (`scripts/chaos-docker.sh`), container smoke runs, `helm lint`/`helm template`, and live Kubernetes StatefulSet scheduling remain unexecuted here.
+3. **Not Yet Tested Live:**
+   - The 5-node Docker Compose stack (`deploy/compose/docker-compose.5node.yml`), the raw `deploy/k8s/` manifests (`kubectl apply -k deploy/k8s`), and TLS/auth enabled on Kubernetes remain untested live.
    - Multi-arch GHCR publishing is automated via [.github/workflows/release-docker.yml](./.github/workflows/release-docker.yml) on release tags (`v*`) or explicit `workflow_dispatch`. Run locally on a Docker/Kubernetes host via:
 
 ```bash
@@ -226,7 +231,7 @@ All benchmarks ran on **one machine** (Windows 11 + WSL2 Ubuntu `6.6.87.2-micros
 
 ## Known Limitations & Future Work
 
-- **Known limitations:** Single Raft group (no horizontal range sharding / Multi-Raft); no leader leases or follower reads (`ReadIndex` always checks quorum); bounded single-entry `Txn` limits (`64` conditions, `64` ops); same-machine WSL2 benchmark environment; Docker/Kubernetes orchestrators verified statically only when container CLIs are absent.
+- **Known limitations:** Single Raft group (no horizontal range sharding / Multi-Raft); no leader leases or follower reads (`ReadIndex` always checks quorum); bounded single-entry `Txn` limits (`64` conditions, `64` ops); same-machine WSL2 benchmark environment; 3-node Docker Compose chaos and the Helm chart (tested on a local `kind` cluster with TLS and auth disabled) were verified on one host, while the 5-node Compose stack, raw `deploy/k8s/` manifests, and TLS/auth on Kubernetes remain untested live.
 - **Future work:** Multi-Raft sharding + 2PC across shards, clock-bounded leader leases, follower reads, and vectorized SSTable block caching.
 
 ---

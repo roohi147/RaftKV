@@ -5,6 +5,12 @@ All notable changes to RaftKV will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Helm chart: cast ports to integers so peer addresses render correctly. With the v2.0.0 chart, pods could not find each other or elect a leader.
+- `raftkv_snapshot_size_bytes` now updates for automatic snapshots, not only manual snapshots and backups.
+
 ## [2.0.0] - 2026-12-31
 
 ### Added

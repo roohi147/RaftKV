@@ -38,7 +38,12 @@ All checks below ran on WSL2 Ubuntu (`go1.27.5`, `linux/amd64`):
 
 - **Single Consensus Group:** RaftKV runs a single Raft group (no Multi-Raft sharding or cross-shard 2PC); no leader leases or follower reads (`ReadIndex` verifies quorum).
 - **Single-Host Benchmark Caveat:** Real-disk benchmark telemetry in [docs/BENCHMARKS.md](./BENCHMARKS.md) and [docs/benchmark-results/](./benchmark-results/) ran on `/var/tmp` (`ext4` on `/dev/sdd`) over `127.0.0.1` loopback TCP under WSL2 Ubuntu and must not be extrapolated into multi-AZ production guarantees.
-- **Orchestrator Verification Status:** YAML/JSON manifests (`deploy/compose/`, `deploy/k8s/`, `deploy/prometheus/`, `deploy/grafana/`) and config tags were validated offline, whereas live Docker container smoke tests (`docker`), `helm lint` / `helm template`, and live Kubernetes StatefulSet scheduling (`kubectl`) were **not executed** on the build host because those daemon/CLI tools were unavailable.
+- **Orchestrator Verification Status:** At release time, YAML/JSON manifests (`deploy/compose/`, `deploy/k8s/`, `deploy/prometheus/`, `deploy/grafana/`) and config tags were validated offline, while live container/Kubernetes runs were not executed on the build host.
+  - **Post-release verification (`2026-12-31`, run after release on one laptop):**
+    - **Docker Compose (`deploy/compose/docker-compose.3node.yml`):** `scripts/chaos-docker.sh` ran 4 container kills and 1 network disconnect over 40 s with `100/100` keys correct and `0` errors in `25,159` operations ([docker-chaos.txt](./verification/docker-chaos.txt)), leader failover from `n1` (term 1) to `n3` (term 2) ([docker-chaos-leader.txt](./verification/docker-chaos-leader.txt)), and all 3 Prometheus targets `up` with Grafana live.
+    - **Helm / Kubernetes (`deploy/helm/raftkv`):** Tested on a local `kind` cluster with TLS and auth disabled (`tls.enabled=false`, `tls.insecureDev=true`, `auth.enabled=false`); `helm lint`, `helm template`, 3/3 StatefulSet rollout, and leader-pod force deletion (`raftkv-1` -> `raftkv-0`, term 1 -> term 2, `hello` = `world`) passed ([helm-kind.txt](./verification/helm-kind.txt)).
+    - **Known issue in v2.0.0:** the Helm chart in the `v2.0.0` tag renders invalid peer ports, so the cluster cannot elect a leader. The Kubernetes result above uses the fixed chart on `main`.
+    - **Not tested live:** The 5-node Docker Compose stack (`deploy/compose/docker-compose.5node.yml`), raw `deploy/k8s/` manifests, and TLS/auth on Kubernetes.
 
 ---
 
