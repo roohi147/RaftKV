@@ -1,0 +1,93 @@
+=== Before fix ===
+==> Linting deploy/helm/raftkv
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+NAME: raftkv
+LAST DEPLOYED: Thu Dec 31 13:06:53 2026
+NAMESPACE: raftkv
+STATUS: deployed
+REVISION: 1
+TEST SUITE: None
+NOTES:
+RaftKV 2.0 has been deployed!
+
+1. Client service endpoint:
+   raftkv-client.raftkv.svc.cluster.local:8001
+
+2. Verify cluster status:
+   kubectl -n raftkv get pods -l app.kubernetes.io/instance=raftkv
+
+3. Check readiness / health / metrics on port 9001 (/healthz, /readyz, /metrics).
+Waiting for 3 pods to be ready...
+error: timed out waiting for the condition
+NAME       READY   STATUS    RESTARTS   AGE    IP            NODE                   NOMINATED NODE   READINESS GATES
+raftkv-0   0/1     Running   0          3m2s   10.244.0.8    raftkv-control-plane   <none>           <none>
+raftkv-1   0/1     Running   0          3m2s   10.244.0.10   raftkv-control-plane   <none>           <none>
+raftkv-2   0/1     Running   0          3m2s   10.244.0.9    raftkv-control-plane   <none>           <none>
+$ rk put hello world
+command terminated with exit code 1
+
+=== After fix ===
+$ helm lint deploy/helm/raftkv
+==> Linting deploy/helm/raftkv
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+
+$ helm install raftkv deploy/helm/raftkv -n raftkv --create-namespace --set image.repository=raftkv --set image.tag=local --set tls.enabled=false --set tls.insecureDev=true --set auth.enabled=false
+NAME: raftkv
+LAST DEPLOYED: Thu Dec 31 13:14:12 2026
+NAMESPACE: raftkv
+STATUS: deployed
+REVISION: 1
+TEST SUITE: None
+NOTES:
+RaftKV 2.0 has been deployed!
+
+1. Client service endpoint:
+   raftkv-client.raftkv.svc.cluster.local:8001
+
+2. Verify cluster status:
+   kubectl -n raftkv get pods -l app.kubernetes.io/instance=raftkv
+
+3. Check readiness / health / metrics on port 9001 (/healthz, /readyz, /metrics).
+
+$ kubectl -n raftkv rollout status statefulset/raftkv --timeout=180s
+Waiting for 3 pods to be ready...
+Waiting for 2 pods to be ready...
+Waiting for 1 pods to be ready...
+statefulset rolling update complete 3 pods at revision raftkv-787858bbdc...
+
+$ kubectl -n raftkv get pods -o wide
+NAME       READY   STATUS    RESTARTS   AGE   IP            NODE                   NOMINATED NODE   READINESS GATES
+raftkv-0   1/1     Running   0          19s   10.244.0.17   raftkv-control-plane   <none>           <none>
+raftkv-1   1/1     Running   0          19s   10.244.0.18   raftkv-control-plane   <none>           <none>
+raftkv-2   1/1     Running   0          19s   10.244.0.19   raftkv-control-plane   <none>           <none>
+
+$ POD=raftkv-0
+$ rk put hello world
+OK
+$ rk status
+node=raftkv-0 role=follower term=1 leader=raftkv-1 commit=2 applied=2 last_log=2@1
+
+$ POD=raftkv-0  # non-leader pod
+$ kubectl -n raftkv delete pod raftkv-1 --grace-period=0 --force
+Warning: Immediate deletion does not wait for confirmation that the running resource has been terminated. The resource may continue to run on the cluster indefinitely.
+pod "raftkv-1" force deleted from raftkv namespace
+$ rk get hello
+world
+$ rk status
+node=raftkv-0 role=leader term=2 leader=raftkv-0 commit=3 applied=3 last_log=3@2
+
+Waiting for 3/3 pods to be ready...
+Waiting for 1 pods to be ready...
+statefulset rolling update complete 3 pods at revision raftkv-787858bbdc...
+NAME       READY   STATUS    RESTARTS   AGE   IP            NODE                   NOMINATED NODE   READINESS GATES
+raftkv-0   1/1     Running   0          43s   10.244.0.17   raftkv-control-plane   <none>           <none>
+raftkv-1   1/1     Running   0          20s   10.244.0.20   raftkv-control-plane   <none>           <none>
+raftkv-2   1/1     Running   0          43s   10.244.0.19   raftkv-control-plane   <none>           <none>
+$ rk get hello
+world
+$ rk status
+node=raftkv-0 role=leader term=2 leader=raftkv-0 commit=3 applied=3 last_log=3@2
