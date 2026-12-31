@@ -4,9 +4,7 @@
 ![Go Version](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-**RaftKV** is a fault-tolerant, strongly consistent (linearizable) distributed key-value database implemented in **Go** on a **from-scratch Raft consensus engine** faithful to Ongaro & Ousterhout's extended Raft paper (Figure 2) and Ongaro's PhD dissertation — backed by a pluggable `storage.Engine` supporting both an `O(1)` copy-on-write B-tree `MemoryEngine` and a custom disk-backed `LSMEngine`, ordered `Scan`/`ScanPrefix` queries, single-entry atomic multi-key transactions, lock-free snapshot capture, resumable `InstallSnapshot` streaming, dynamic RBAC/certificate rotation, and Kubernetes/Helm deployment manifests.
-
-> See [docs/ENGINEERING_CASE_STUDIES.md](./docs/ENGINEERING_CASE_STUDIES.md) for deep-dives into production-hardening bugs fixed during verification.
+RaftKV is a distributed key-value store written in Go, built on a Raft implementation written from scratch. It keeps data available and consistent when servers crash or lose contact, as long as a majority is still running.
 
 ![Terminal recording: a 3-node cluster loses its leader, elects a new one, keeps all 100 keys, and the old node catches up](./docs/images/leader-failure-demo.gif)
 
