@@ -14,12 +14,12 @@ data:
     heartbeat_interval: "50ms"
     election_timeout_min: "300ms"
     election_timeout_max: "600ms"
-    snapshot_threshold: {{ .Values.snapshotThreshold }}
+    snapshot_threshold: {{ int64 .Values.snapshotThreshold }}
     snapshot_retain: {{ .Values.snapshotRetain }}
     wal_segment_size: 67108864
     fsync: {{ .Values.fsync | quote }}
     storage_engine: {{ .Values.storageEngine | quote }}
-    lsm_memtable_bytes: {{ .Values.lsmMemtableBytes }}
+    lsm_memtable_bytes: {{ int64 .Values.lsmMemtableBytes }}
     lsm_compaction_trigger: {{ .Values.lsmCompactionTrigger }}
     lsm_bloom_fp_rate: {{ .Values.lsmBloomFPRate }}
     lsm_sync_wal: {{ .Values.lsmSyncWAL }}

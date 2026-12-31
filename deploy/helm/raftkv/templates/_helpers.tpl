@@ -30,7 +30,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $full := include "raftkv.fullname" . -}}
 {{- $svc := include "raftkv.headlessService" . -}}
 {{- $ns := .Release.Namespace -}}
-{{- $port := .Values.ports.raft -}}
+{{- $port := int .Values.ports.raft -}}
 {{- $n := int .Values.replicaCount -}}
 {{- range $i := until $n -}}
 {{- if $i }},{{ end -}}
@@ -42,7 +42,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $full := include "raftkv.fullname" . -}}
 {{- $svc := include "raftkv.headlessService" . -}}
 {{- $ns := .Release.Namespace -}}
-{{- $port := .Values.ports.client -}}
+{{- $port := int .Values.ports.client -}}
 {{- $n := int .Values.replicaCount -}}
 {{- range $i := until $n -}}
 {{- if $i }},{{ end -}}
